@@ -1,0 +1,342 @@
+package local.excelmerge;
+
+import com.intellij.database.DatabaseDataKeys;
+import com.intellij.database.console.JdbcConsole;
+import com.intellij.database.console.client.DatabaseSessionClientWithFile;
+import com.intellij.database.console.session.DatabaseSession;
+import com.intellij.database.console.session.DatabaseSessionManager;
+import com.intellij.database.console.session.DatabaseSessionViewService;
+import com.intellij.database.console.session.SessionsUtil;
+import com.intellij.database.datagrid.ConsoleGridDataHookUp;
+import com.intellij.database.datagrid.DataGrid;
+import com.intellij.database.datagrid.DatabaseGridDataHookUp;
+import com.intellij.database.datagrid.GridColumn;
+import com.intellij.database.datagrid.GridRow;
+import com.intellij.database.datagrid.ModelIndex;
+import com.intellij.database.editor.DataGridContainer;
+import com.intellij.database.extractors.DatabaseObjectFormatterConfig;
+import com.intellij.database.extractors.ObjectFormatter;
+import com.intellij.database.extractors.ObjectFormatterMode;
+import com.intellij.database.remote.jdbc.LobInfo;
+import com.intellij.database.run.ReservedCellValue;
+import com.intellij.database.run.ScriptingClientDataConsumer;
+import com.intellij.database.run.session.LogView;
+import com.intellij.database.run.ui.DataAccessType;
+import com.intellij.execution.ui.RunnerLayoutUi;
+import com.intellij.openapi.fileEditor.FileEditorManager;
+import com.intellij.openapi.project.Project;
+import com.intellij.openapi.util.Disposer;
+import com.intellij.ui.content.Content;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+final class ResultTabs {
+    private static final DatabaseObjectFormatterConfig XLSX_FORMAT =
+            new DatabaseObjectFormatterConfig(ObjectFormatterMode.DEFAULT);
+    private static final String TABLE_VIEW_GROUP_NAME = "表 / 视图";
+
+    private ResultTabs() {}
+
+    static List<Result> find(Project project, DataGrid focused) {
+        Map<String, Result> results = new LinkedHashMap<>();
+        for (JdbcConsole console : JdbcConsole.getActiveConsoles(project)) {
+            for (Content content : console.getContents()) {
+                addContent(content, console, results);
+            }
+        }
+        var views = DatabaseSessionViewService.getInstance();
+        for (var session : DatabaseSessionManager.getSessions(project)) {
+            for (DatabaseSessionClientWithFile client : session.getClientsWithFile()) {
+                addView(views.getClientViewIfAny(client), client, results);
+            }
+            addView(views.getViewIfAny(session), null, results);
+        }
+        for (var editor : FileEditorManager.getInstance(project).getAllEditors()) {
+            var grid = editor instanceof DataGridContainer container
+                    ? container.getDataGrid() : editor.getUserData(DatabaseDataKeys.GRID_KEY);
+            addGrid(grid, editor.getName(), null, results);
+        }
+        addGrid(focused, null, null, results);
+        return List.copyOf(results.values());
+    }
+
+    static Scope scopeForConsole(JdbcConsole console) {
+        if (console == null) {
+            return null;
+        }
+        var session = console.getSession();
+        var dataSource = console.getDataSource();
+        if (dataSource == null && session != null) {
+            dataSource = session.getConnectionPoint().getDataSource();
+        }
+        String sessionKey = session != null ? "session:" + session.getId()
+                : (dataSource != null ? "ds:" + dataSource.getUniqueId() : "console");
+        String sessionName = session != null ? Objects.requireNonNullElse(session.getTitle(), "查询会话") : "查询会话";
+        var file = console.getVirtualFile();
+        return new Scope(
+                dataSource == null ? sessionKey : dataSource.getUniqueId(),
+                dataSource == null ? sessionName : dataSource.getName(),
+                file == null ? sessionKey : file.getUrl(),
+                file == null ? sessionName : SessionsUtil.getClientTitle(file));
+    }
+
+    private static void addView(LogView<?> view, DatabaseSessionClientWithFile client, Map<String, Result> results) {
+        RunnerLayoutUi layout = view != null && view.isValid() ? view.getUi() : null;
+        if (layout != null && !layout.isDisposed()) {
+            for (Content content : layout.getContents()) {
+                addContent(content, client, results);
+            }
+        }
+    }
+
+    private static void addContent(Content content, DatabaseSessionClientWithFile client, Map<String, Result> results) {
+        if (content.isValid()) {
+            addGrid(ScriptingClientDataConsumer.getDataGrid(content), content.getDisplayName(), client, results);
+        }
+    }
+
+    private static void addGrid(DataGrid grid, String title, DatabaseSessionClientWithFile client, Map<String, Result> results) {
+        if (grid == null || Disposer.isDisposed(grid) || !(grid.getDataHookup() instanceof DatabaseGridDataHookUp hookup)) {
+            return;
+        }
+        var session = hookup.getSession();
+        var dbDataSource = hookup.getDataSource();
+        var localSource = session != null ? session.getConnectionPoint().getDataSource() : null;
+        if (session == null && dbDataSource == null) {
+            return;
+        }
+        String ownerId = session != null ? Long.toString(session.getId()) : dbDataSource.getUniqueId();
+        String gridKey = ownerId + ":" + grid.getUniqueId();
+        if (results.containsKey(gridKey)) {
+            return;
+        }
+        boolean isConsole = hookup instanceof ConsoleGridDataHookUp;
+        var databaseTable = hookup.getDatabaseTable();
+        if (title == null || title.isBlank()) {
+            title = grid.getDisplayName();
+        }
+        if ((title == null || title.isBlank()) && databaseTable != null) {
+            title = databaseTable.getName();
+        }
+        if (title == null || title.isBlank()) {
+            title = "查询结果";
+        }
+        var sessionName = session != null ? Objects.requireNonNullElse(session.getTitle(), "查询会话") : "数据视图";
+        if (isConsole && client == null && session != null) {
+            var consoleHookup = (ConsoleGridDataHookUp) hookup;
+            for (var candidate : session.getClientsWithFile()) {
+                if (candidate instanceof JdbcConsole console && consoleHookup.isChildOf(console)) {
+                    client = candidate;
+                    break;
+                }
+            }
+        }
+        String sessionKey = "session:" + ownerId;
+        String sourceId = localSource != null ? localSource.getUniqueId()
+                : (dbDataSource != null ? dbDataSource.getUniqueId() : sessionKey);
+        String sourceName = localSource != null ? localSource.getName()
+                : (dbDataSource != null ? dbDataSource.getName() : sessionName);
+
+        String consoleId;
+        String consoleName;
+        if (!isConsole && client == null) {
+            consoleId = "tables:" + sourceId;
+            consoleName = TABLE_VIEW_GROUP_NAME;
+        } else {
+            var file = client == null ? null : client.getVirtualFile();
+            consoleId = file == null ? sessionKey : file.getUrl();
+            consoleName = file == null ? sessionName : SessionsUtil.getClientTitle(file);
+        }
+        var scope = new Scope(sourceId, sourceName, consoleId, consoleName);
+        results.put(gridKey, new Result(grid, scope, title));
+    }
+
+    record Scope(String sourceId, String sourceName, String consoleId, String consoleName) {
+        String displayLabel() {
+            return sourceName.equals(consoleName) ? sourceName : sourceName + " / " + consoleName;
+        }
+    }
+
+    record QueryRef(String sql, int subQueryIndex, DatabaseSession session, String fallbackText) {
+        String resolve() {
+            if (sql != null && !sql.isBlank() && session != null) {
+                String resolved = ResultQuery.find(sql, subQueryIndex, session);
+                if (resolved != null && !resolved.isBlank()) {
+                    return resolved;
+                }
+            }
+            return fallbackText;
+        }
+    }
+
+    record Snapshot(String sheetName, List<String> headers, List<Object[]> rows,
+                    String sourceLabel, String resultTitle, QueryRef queryRef) {
+        WorkbookWriter.Sheet toWorkbookSheet(boolean includeQuery) {
+            String query = includeQuery && queryRef != null ? queryRef.resolve() : null;
+            return new WorkbookWriter.Sheet(sheetName, headers, rows, query, sourceLabel, resultTitle);
+        }
+    }
+
+    record Result(DataGrid grid, Scope scope, String title) {
+        int loadedRows() {
+            if (Disposer.isDisposed(grid)) {
+                return 0;
+            }
+            return grid.getDataModel(DataAccessType.DATABASE_DATA).getRowCount();
+        }
+
+        int exportRows() {
+            if (Disposer.isDisposed(grid)) {
+                return 0;
+            }
+            return grid.getVisibleRowsCount();
+        }
+
+        String problem() {
+            if (Disposer.isDisposed(grid)) {
+                return "结果标签页已关闭";
+            }
+            var hookup = grid.getDataHookup();
+            var model = grid.getDataModel(DataAccessType.DATABASE_DATA);
+            if (!grid.isReady() || hookup.getBusyCount() > 0 || model.isUpdatingNow()) {
+                return "查询结果仍在加载";
+            }
+            if (grid.isEditing() || grid.getDataSupport().hasPendingChanges()) {
+                return "结果有未提交的修改";
+            }
+            if (model.getColumnCount() == 0 || grid.getVisibleColumns().size() == 0) {
+                return "没有可导出的可见列";
+            }
+            var page = hookup.getPageModel();
+            if (!page.isFirstPage() || !page.isLastPage()
+                    || (page.isTotalRowCountPrecise() && page.getTotalRowCount() > model.getRowCount())) {
+                return "结果分页或尚未完整加载";
+            }
+            return null;
+        }
+
+        Snapshot snapshot(String sheetName, boolean includeQuery) {
+            var problem = problem();
+            if (problem != null) {
+                throw new IllegalArgumentException(title + "：" + problem);
+            }
+            var model = grid.getDataModel(DataAccessType.DATABASE_DATA);
+            var indexConverter = grid.getRawIndexConverter();
+            var columnOrder = indexConverter.column2View();
+            var rowOrder = indexConverter.row2View();
+            var columns = Arrays.stream(grid.getVisibleColumns().asArray()).boxed()
+                    .filter(index -> columnOrder.applyAsInt(index) >= 0)
+                    .sorted(Comparator.comparingInt(columnOrder::applyAsInt))
+                    .map(index -> ModelIndex.forColumn(model, index))
+                    .toList();
+            var rows = Arrays.stream(grid.getVisibleRows().asArray()).boxed()
+                    .filter(index -> rowOrder.applyAsInt(index) >= 0)
+                    .sorted(Comparator.comparingInt(rowOrder::applyAsInt))
+                    .map(index -> ModelIndex.forRow(model, index))
+                    .toList();
+            var descriptors = columns.stream().map(model::getColumn).toList();
+            var headers = descriptors.stream().map(GridColumn::getName).toList();
+            var formatter = grid.getObjectFormatter();
+            var cells = new ArrayList<Object[]>(rows.size());
+            for (ModelIndex<GridRow> row : rows) {
+                var values = new Object[columns.size()];
+                for (int column = 0; column < columns.size(); column++) {
+                    try {
+                        values[column] = cellValue(model.getValueAt(row, columns.get(column)), descriptors.get(column), formatter);
+                    } catch (IllegalArgumentException exception) {
+                        throw new IllegalArgumentException(
+                                sheetName + " · 第 " + (cells.size() + 1) + " 行 · " + headers.get(column)
+                                        + "：" + exception.getMessage(), exception);
+                    }
+                }
+                cells.add(values);
+            }
+            QueryRef queryRef = null;
+            if (includeQuery && grid.getDataHookup() instanceof DatabaseGridDataHookUp hookup) {
+                String fallback = null;
+                if (!(hookup instanceof ConsoleGridDataHookUp)) {
+                    var table = hookup.getDatabaseTable();
+                    String tableName = table != null && table.getName() != null ? table.getName() : title;
+                    fallback = "表 / 视图：" + tableName;
+                }
+                queryRef = new QueryRef(hookup.getQueryText(), hookup.getSubQueryIndex(), hookup.getSession(), fallback);
+            }
+            return new Snapshot(sheetName, headers, cells, scope.displayLabel(), title, queryRef);
+        }
+    }
+
+    static Object normalizeTemporal(Object value) {
+        if (value instanceof LocalDate date && !date.isBefore(WorkbookWriter.MIN_EXCEL_DATE)) {
+            return new WorkbookWriter.ExcelDate(date);
+        }
+        if (value instanceof java.sql.Date sqlDate) {
+            LocalDate date = sqlDate.toLocalDate();
+            if (!date.isBefore(WorkbookWriter.MIN_EXCEL_DATE)) {
+                return new WorkbookWriter.ExcelDate(date);
+            }
+            return null;
+        }
+        if (value instanceof LocalDateTime dateTime && !dateTime.toLocalDate().isBefore(WorkbookWriter.MIN_EXCEL_DATE)) {
+            return new WorkbookWriter.ExcelDateTime(dateTime, dateTime.getNano() != 0);
+        }
+        if (value instanceof java.sql.Timestamp timestamp) {
+            LocalDateTime dateTime = timestamp.toLocalDateTime();
+            if (!dateTime.toLocalDate().isBefore(WorkbookWriter.MIN_EXCEL_DATE)) {
+                return new WorkbookWriter.ExcelDateTime(dateTime, dateTime.getNano() != 0);
+            }
+            return null;
+        }
+        return null;
+    }
+
+    private static Object cellValue(Object value, GridColumn column, ObjectFormatter formatter) {
+        if (value == null || value == ReservedCellValue.UNSET || value == ReservedCellValue.NULL) {
+            return null;
+        }
+        if ((value instanceof LobInfo<?> lob && lob.isTruncated())
+                || value instanceof java.sql.Blob || value instanceof java.sql.Clob) {
+            throw new IllegalArgumentException("大字段尚未完整加载");
+        }
+        if (value instanceof Boolean || value instanceof Byte || value instanceof Short || value instanceof Integer) {
+            return value;
+        }
+        if (value instanceof Long numeric) {
+            if (WorkbookWriter.canUseExcelNumber(numeric)) {
+                return numeric;
+            }
+            return new WorkbookWriter.OverflowNumber(Long.toString(numeric));
+        }
+        if (value instanceof Number number) {
+            if (WorkbookWriter.canUseExcelNumber(number)) {
+                if (number instanceof BigDecimal decimal) {
+                    var stripped = decimal.stripTrailingZeros();
+                    if (stripped.scale() <= 0) {
+                        return new WorkbookWriter.ExcelNumber(number.doubleValue(), true, stripped.longValueExact());
+                    }
+                }
+                return new WorkbookWriter.ExcelNumber(number.doubleValue());
+            }
+            if (Double.isFinite(number.doubleValue())) {
+                String plain = number instanceof BigDecimal decimal
+                        ? decimal.toPlainString()
+                        : formatter.objectToString(value, column, XLSX_FORMAT);
+                return new WorkbookWriter.OverflowNumber(plain);
+            }
+            return formatter.objectToString(value, column, XLSX_FORMAT);
+        }
+        Object temporal = normalizeTemporal(value);
+        if (temporal != null) {
+            return temporal;
+        }
+        return formatter.objectToString(value, column, XLSX_FORMAT);
+    }
+}

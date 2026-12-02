@@ -1,0 +1,22 @@
+<idea-plugin>
+    <id>local.excelmerge.datagrip</id>
+    <name>Excel Merge for DataGrip</name>
+    <version>1.3.2</version>
+    <vendor>Local</vendor>
+    <description>Export selected, fully loaded DataGrip query results and table views to one Excel workbook.</description>
+    <idea-version since-build="261.24374.56" until-build="261.*"/>
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.database</depends>
+    <extensions defaultExtensionNs="com.intellij">
+        <notificationGroup id="ExcelMerge.Notification" displayType="BALLOON"/>
+    </extensions>
+    <actions>
+        <action id="ExcelMerge.ExportResults" class="local.excelmerge.ExportResultsAction"
+                text="导出查询结果到 Excel" description="选择已打开的查询结果或表视图并保存为一个工作簿"
+                icon="AllIcons.ToolbarDecorator.Export">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <add-to-group group-id="Console.TableResult.Group.Common.Last" anchor="last"/>
+            <add-to-group group-id="Console.TableResult.PopupGroup" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>
