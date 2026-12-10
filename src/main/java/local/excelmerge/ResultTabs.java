@@ -19,7 +19,6 @@ import com.intellij.database.extractors.ObjectFormatter;
 import com.intellij.database.extractors.ObjectFormatterMode;
 import com.intellij.database.remote.jdbc.LobInfo;
 import com.intellij.database.run.ReservedCellValue;
-import com.intellij.database.run.ScriptingClientDataConsumer;
 import com.intellij.database.run.session.LogView;
 import com.intellij.database.run.ui.DataAccessType;
 import com.intellij.execution.ui.RunnerLayoutUi;
@@ -28,7 +27,9 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.ui.content.Content;
 
+import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.text.Collator;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -36,6 +37,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -43,6 +45,34 @@ final class ResultTabs {
     private static final DatabaseObjectFormatterConfig XLSX_FORMAT =
             new DatabaseObjectFormatterConfig(ObjectFormatterMode.DEFAULT);
     private static final String TABLE_VIEW_GROUP_NAME = "表 / 视图";
+    private static final ThreadLocal<Collator> NATURAL_COLLATOR = ThreadLocal.withInitial(() -> {
+        Collator collator = Collator.getInstance(Locale.CHINA);
+        collator.setStrength(Collator.SECONDARY);
+        return collator;
+    });
+
+    static final Comparator<Scope> SCOPE_COMPARATOR = (a, b) -> {
+        if (a == b) {
+            return 0;
+        }
+        int bySourceName = compareNatural(a.sourceName(), b.sourceName());
+        if (bySourceName != 0) {
+            return bySourceName;
+        }
+        int bySourceId = a.sourceId().compareTo(b.sourceId());
+        if (bySourceId != 0) {
+            return bySourceId;
+        }
+        int byTableGroup = Boolean.compare(a.isTableGroup(), b.isTableGroup());
+        if (byTableGroup != 0) {
+            return byTableGroup;
+        }
+        int byConsoleName = compareNatural(a.consoleName(), b.consoleName());
+        if (byConsoleName != 0) {
+            return byConsoleName;
+        }
+        return a.consoleId().compareTo(b.consoleId());
+    };
 
     private ResultTabs() {}
 
@@ -66,7 +96,92 @@ final class ResultTabs {
             addGrid(grid, editor.getName(), null, results);
         }
         addGrid(focused, null, null, results);
-        return List.copyOf(results.values());
+        var sorted = new ArrayList<>(results.values());
+        sorted.sort(Comparator.comparing(Result::scope, SCOPE_COMPARATOR));
+        return List.copyOf(sorted);
+    }
+
+    static int compareNatural(String left, String right) {
+        String a = left == null ? "" : left;
+        String b = right == null ? "" : right;
+        if (a.equals(b)) {
+            return 0;
+        }
+        Collator collator = NATURAL_COLLATOR.get();
+        int ia = 0;
+        int ib = 0;
+        int lenA = a.length();
+        int lenB = b.length();
+        while (ia < lenA && ib < lenB) {
+            boolean digitA = isAsciiDigit(a.charAt(ia));
+            boolean digitB = isAsciiDigit(b.charAt(ib));
+            if (digitA && digitB) {
+                int endA = scanDigits(a, ia);
+                int endB = scanDigits(b, ib);
+                int cmp = compareUnsignedNumbers(a, ia, endA, b, ib, endB);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                ia = endA;
+                ib = endB;
+            } else {
+                int endA = digitA ? scanDigits(a, ia) : scanNonDigits(a, ia);
+                int endB = digitB ? scanDigits(b, ib) : scanNonDigits(b, ib);
+                int cmp = collator.compare(a.substring(ia, endA), b.substring(ib, endB));
+                if (cmp != 0) {
+                    return cmp;
+                }
+                ia = endA;
+                ib = endB;
+            }
+        }
+        if (ia != lenA || ib != lenB) {
+            return Integer.compare(lenA - ia, lenB - ib);
+        }
+        return a.compareTo(b);
+    }
+
+    private static boolean isAsciiDigit(char ch) {
+        return ch >= '0' && ch <= '9';
+    }
+
+    private static int scanDigits(String text, int start) {
+        int i = start;
+        while (i < text.length() && isAsciiDigit(text.charAt(i))) {
+            i++;
+        }
+        return i;
+    }
+
+    private static int scanNonDigits(String text, int start) {
+        int i = start;
+        while (i < text.length() && !isAsciiDigit(text.charAt(i))) {
+            i++;
+        }
+        return i;
+    }
+
+    private static int compareUnsignedNumbers(String a, int startA, int endA, String b, int startB, int endB) {
+        int nzA = startA;
+        while (nzA < endA && a.charAt(nzA) == '0') {
+            nzA++;
+        }
+        int nzB = startB;
+        while (nzB < endB && b.charAt(nzB) == '0') {
+            nzB++;
+        }
+        int sigLenA = endA - nzA;
+        int sigLenB = endB - nzB;
+        if (sigLenA != sigLenB) {
+            return Integer.compare(sigLenA, sigLenB);
+        }
+        for (int i = 0; i < sigLenA; i++) {
+            int cmp = Character.compare(a.charAt(nzA + i), b.charAt(nzB + i));
+            if (cmp != 0) {
+                return cmp;
+            }
+        }
+        return 0;
     }
 
     static Scope scopeForConsole(JdbcConsole console) {
@@ -98,9 +213,42 @@ final class ResultTabs {
         }
     }
 
+    private static final Method CONTENT_GRID_GETTER = resolveContentGridGetter();
+
+    private static Method resolveContentGridGetter() {
+        for (String className : List.of(
+                "com.intellij.database.grid.impl.ScriptingClientDataConsumerImpl",
+                "com.intellij.database.run.ScriptingClientDataConsumer")) {
+            try {
+                Class<?> cls = Class.forName(className);
+                return cls.getMethod("getDataGrid", Content.class);
+            } catch (ReflectiveOperationException ignored) {
+                // Try next DataGrip version location.
+            }
+        }
+        return null;
+    }
+
+    private static DataGrid gridFromContent(Content content) {
+        if (CONTENT_GRID_GETTER != null) {
+            try {
+                if (CONTENT_GRID_GETTER.invoke(null, content) instanceof DataGrid grid) {
+                    return grid;
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // Fall back to user data / container lookup below.
+            }
+        }
+        DataGrid fromUserData = content.getUserData(DatabaseDataKeys.GRID_KEY);
+        if (fromUserData != null) {
+            return fromUserData;
+        }
+        return content.getComponent() instanceof DataGridContainer container ? container.getDataGrid() : null;
+    }
+
     private static void addContent(Content content, DatabaseSessionClientWithFile client, Map<String, Result> results) {
         if (content.isValid()) {
-            addGrid(ScriptingClientDataConsumer.getDataGrid(content), content.getDisplayName(), client, results);
+            addGrid(gridFromContent(content), content.getDisplayName(), client, results);
         }
     }
 
@@ -161,6 +309,10 @@ final class ResultTabs {
     }
 
     record Scope(String sourceId, String sourceName, String consoleId, String consoleName) {
+        boolean isTableGroup() {
+            return consoleId.startsWith("tables:");
+        }
+
         String displayLabel() {
             return sourceName.equals(consoleName) ? sourceName : sourceName + " / " + consoleName;
         }

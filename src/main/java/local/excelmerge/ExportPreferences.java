@@ -8,6 +8,7 @@ final class ExportPreferences {
     static final String LAST_DIRECTORY = "local.excelmerge.lastDirectory";
     static final String ONLY_NON_EMPTY = "local.excelmerge.onlyNonEmpty";
     static final String INCLUDE_QUERY = "local.excelmerge.includeQuery";
+    static final String USE_RESULT_TITLE_AS_SHEET_NAME = "local.excelmerge.useResultTitleAsSheetName";
     static final String REVEAL_AFTER_EXPORT = "local.excelmerge.revealAfterExport";
     static final String DIALOG_DIMENSION_KEY = "local.excelmerge.ExportDialog";
     static final String SPLITTER_PROPORTION_KEY = "local.excelmerge.ExportDialog.splitter";
@@ -38,6 +39,14 @@ final class ExportPreferences {
 
     static void setIncludeQuery(boolean value) {
         PropertiesComponent.getInstance().setValue(INCLUDE_QUERY, value, false);
+    }
+
+    static boolean useResultTitleAsSheetName() {
+        return PropertiesComponent.getInstance().getBoolean(USE_RESULT_TITLE_AS_SHEET_NAME, false);
+    }
+
+    static void setUseResultTitleAsSheetName(boolean value) {
+        PropertiesComponent.getInstance().setValue(USE_RESULT_TITLE_AS_SHEET_NAME, value, false);
     }
 
     static boolean revealAfterExport() {

@@ -1,5 +1,5 @@
 param(
-    [string]$DataGripPath = 'C:\Program Files\JetBrains\DataGrip 2026.1.3',
+    [string]$DataGripPath = '',
     [switch]$SkipTests
 )
 
@@ -7,15 +7,23 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $projectRoot = $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($DataGripPath)) {
+    $candidates = @(Get-ChildItem -Path 'C:\Program Files\JetBrains' -Directory -Filter 'DataGrip*' -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'build.txt') } |
+        Sort-Object Name -Descending)
+    if ($candidates.Count -gt 0) {
+        $DataGripPath = $candidates[0].FullName
+    } else {
+        $DataGripPath = 'C:\Program Files\JetBrains\DataGrip 2026.3.1'
+    }
+}
 $DataGripPath = (Resolve-Path -LiteralPath $DataGripPath).Path
 $java = Join-Path $DataGripPath 'jbr\bin\java.exe'
 $build = (Get-Content -LiteralPath (Join-Path $DataGripPath 'build.txt') -Raw).Trim()
-if ($build -notlike 'DB-261.*') {
-    throw "This plugin targets DataGrip 2026.1 (DB-261.*). Found $build."
+if ($build -notmatch '^DB-(\d+)\.' -or [int]$Matches[1] -lt 261) {
+    throw "This plugin requires DataGrip 2026.1+ (DB-261.* or newer). Found $build."
 }
-if ($build -ne 'DB-261.24374.56') {
-    Write-Warning "Building against $build (baseline verified: DB-261.24374.56)."
-}
+Write-Host "Building against DataGrip at $DataGripPath ($build)."
 
 $appLibraries = @(
     'lib'
@@ -101,13 +109,22 @@ try {
                 throw "Test compilation failed with exit code $LASTEXITCODE."
             }
 
-            $runClassPath = (($testClasses -replace '\\', '/') + ';' + $testClassPath)
+            $stageName = [IO.Path]::GetFileName($stage)
+            $relClasses = ".build/$stageName/classes"
+            $relTestClasses = ".build/$stageName/test-classes"
+            $runClassPath = ($relTestClasses + ';' + $relClasses + ';' + $classPath)
             $testRunArgFile = Join-Path $stage 'java-test.args'
             [IO.File]::WriteAllLines($testRunArgFile, [string[]]@(
                 '-cp', ('"' + $runClassPath + '"')
                 'local.excelmerge.TestRunner'
-            ), [Text.UTF8Encoding]::new($false))
-            & $java "@$testRunArgFile"
+            ), [Text.Encoding]::Default)
+            Push-Location -LiteralPath $projectRoot
+            try {
+                & $java "@$testRunArgFile"
+            }
+            finally {
+                Pop-Location
+            }
             if ($LASTEXITCODE -ne 0) {
                 throw "Unit tests failed with exit code $LASTEXITCODE."
             }

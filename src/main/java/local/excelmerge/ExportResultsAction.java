@@ -9,6 +9,8 @@ import com.intellij.notification.NotificationGroupManager;
 import com.intellij.notification.NotificationType;
 import com.intellij.openapi.actionSystem.ActionUpdateThread;
 import com.intellij.openapi.actionSystem.AnActionEvent;
+import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.Task;
@@ -26,6 +28,9 @@ import java.nio.file.FileSystemException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class ExportResultsAction extends DumbAwareAction {
     private static final Logger LOG = Logger.getInstance(ExportResultsAction.class);
@@ -64,44 +69,64 @@ public final class ExportResultsAction extends DumbAwareAction {
         }
         boolean includeQuery = dialog.includeQuery();
         boolean onlyNonEmpty = dialog.onlyNonEmpty();
+        boolean useResultTitle = dialog.useResultTitleAsSheetName();
         boolean revealAfterExport = dialog.revealAfterExport();
         ExportPreferences.setOnlyNonEmpty(onlyNonEmpty);
         ExportPreferences.setIncludeQuery(includeQuery);
+        ExportPreferences.setUseResultTitleAsSheetName(useResultTitle);
         ExportPreferences.setRevealAfterExport(revealAfterExport);
 
-        var snapshots = new ArrayList<ResultTabs.Snapshot>();
-        long totalRows = 0;
-        try {
-            for (var selection : dialog.selectedResults()) {
-                var snapshot = selection.result().snapshot(selection.name(), includeQuery);
-                if (snapshot.rows().size() != selection.expectedRows()) {
-                    throw new IllegalArgumentException(selection.result().title() + " 的行数已变化，请重新打开导出窗口");
-                }
-                snapshots.add(snapshot);
-                totalRows += snapshot.rows().size();
-            }
-        } catch (IllegalArgumentException exception) {
-            Messages.showErrorDialog(project, exception.getMessage(), "无法导出查询结果");
-            return;
-        }
+        List<ExportDialog.Selection> selections = dialog.selectedResults();
         var path = dialog.destination();
         boolean replace = dialog.replaceExisting();
-        long exportedRows = totalRows;
-        int sheetCount = snapshots.size();
+        int sheetCount = selections.size();
+        var exportedRows = new AtomicLong();
         new Task.Backgroundable(project, "正在生成 Excel", true) {
             @Override
             public void run(@NotNull ProgressIndicator indicator) {
                 indicator.setIndeterminate(false);
+                double snapshotBudget = 0.25;
+                double sqlBudget = includeQuery ? 0.10 : 0.0;
+                var snapshots = new ArrayList<ResultTabs.Snapshot>(selections.size());
+                long totalRows = 0;
+                var app = ApplicationManager.getApplication();
+                for (int i = 0; i < selections.size(); i++) {
+                    indicator.checkCanceled();
+                    var selection = selections.get(i);
+                    indicator.setFraction(snapshotBudget * i / Math.max(1, selections.size()));
+                    indicator.setText("正在读取查询结果 (" + (i + 1) + "/" + selections.size() + ")：" + selection.result().title());
+                    var holder = new AtomicReference<ResultTabs.Snapshot>();
+                    var failure = new AtomicReference<RuntimeException>();
+                    app.invokeAndWait(() -> {
+                        try {
+                            var snapshot = selection.result().snapshot(selection.name(), includeQuery);
+                            if (snapshot.rows().size() != selection.expectedRows()) {
+                                throw new IllegalArgumentException(selection.result().title() + " 的行数已变化，请重新打开导出窗口");
+                            }
+                            holder.set(snapshot);
+                        } catch (RuntimeException exception) {
+                            failure.set(exception);
+                        }
+                    }, ModalityState.any());
+                    if (failure.get() != null) {
+                        throw failure.get();
+                    }
+                    var snapshot = holder.get();
+                    snapshots.add(snapshot);
+                    totalRows += snapshot.rows().size();
+                }
+                exportedRows.set(totalRows);
+
                 var sheets = new ArrayList<WorkbookWriter.Sheet>(snapshots.size());
-                double sqlBudget = includeQuery ? 0.15 : 0.0;
                 for (int i = 0; i < snapshots.size(); i++) {
                     indicator.checkCanceled();
                     if (includeQuery) {
-                        indicator.setFraction(sqlBudget * i / Math.max(1, snapshots.size()));
+                        indicator.setFraction(snapshotBudget + sqlBudget * i / Math.max(1, snapshots.size()));
                         indicator.setText("正在解析 SQL (" + (i + 1) + "/" + snapshots.size() + ")...");
                     }
                     sheets.add(snapshots.get(i).toWorkbookSheet(includeQuery));
                 }
+                double writeOffset = snapshotBudget + sqlBudget;
                 try {
                     WorkbookWriter.write(path, sheets, includeQuery, replace, new WorkbookWriter.Progress() {
                         @Override
@@ -111,7 +136,7 @@ public final class ExportResultsAction extends DumbAwareAction {
 
                         @Override
                         public void update(double fraction, String message) {
-                            indicator.setFraction(Math.min(1.0, sqlBudget + (1.0 - sqlBudget) * fraction));
+                            indicator.setFraction(Math.min(1.0, writeOffset + (1.0 - writeOffset) * fraction));
                             if (message != null) {
                                 indicator.setText(message);
                             }
@@ -125,7 +150,7 @@ public final class ExportResultsAction extends DumbAwareAction {
             @Override
             public void onSuccess() {
                 ExportPreferences.setLastDirectory(path.getParent());
-                notifyExportSuccess(project, path, sheetCount, exportedRows);
+                notifyExportSuccess(project, path, sheetCount, exportedRows.get());
                 if (revealAfterExport) {
                     RevealFileAction.openFile(path);
                 }
@@ -135,7 +160,8 @@ public final class ExportResultsAction extends DumbAwareAction {
             public void onThrowable(@NotNull Throwable error) {
                 Throwable cause = error instanceof UncheckedIOException ? error.getCause() : error;
                 LOG.warn("Excel export failed", cause);
-                Messages.showErrorDialog(project, describeError(cause, path), "无法保存 Excel");
+                String title = cause instanceof IllegalArgumentException ? "无法导出查询结果" : "无法保存 Excel";
+                Messages.showErrorDialog(project, describeError(cause, path), title);
             }
         }.queue();
     }

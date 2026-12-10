@@ -20,20 +20,26 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import javax.swing.AbstractAction;
+import javax.swing.DropMode;
 import javax.swing.JButton;
 import javax.swing.JComponent;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JSeparator;
+import javax.swing.JTable;
 import javax.swing.JTextField;
 import javax.swing.KeyStroke;
 import javax.swing.ListSelectionModel;
 import javax.swing.SwingUtilities;
+import javax.swing.TransferHandler;
 import javax.swing.event.DocumentEvent;
 import javax.swing.filechooser.FileSystemView;
 import javax.swing.table.AbstractTableModel;
 import java.awt.BorderLayout;
 import java.awt.FlowLayout;
+import java.awt.datatransfer.DataFlavor;
+import java.awt.datatransfer.Transferable;
+import java.awt.datatransfer.UnsupportedFlavorException;
 import java.awt.event.ActionEvent;
 import java.awt.event.FocusAdapter;
 import java.awt.event.FocusEvent;
@@ -47,6 +53,7 @@ import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -64,7 +71,11 @@ final class ExportDialog extends DialogWrapper {
     private final TextFieldWithBrowseButton output = new TextFieldWithBrowseButton();
     private final JBCheckBox onlyNonEmptyBox = new JBCheckBox("只导出有数据的查询");
     private final JBCheckBox querySheetBox = new JBCheckBox("将查询输出到单独的工作表");
+    private final JBCheckBox useResultTitleBox = new JBCheckBox("用查询结果名作为 Sheet 名");
     private final JBCheckBox revealAfterExportBox = new JBCheckBox("导出后在文件夹中显示");
+    private final String initialTimestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"));
+    private boolean userEditedOutputPath;
+    private boolean updatingOutputProgrammatically;
     private Path destination;
     private boolean replaceExisting;
 
@@ -74,16 +85,19 @@ final class ExportDialog extends DialogWrapper {
         this.project = project;
         boolean initialOnlyNonEmpty = ExportPreferences.onlyNonEmpty();
         boolean initialIncludeQuery = ExportPreferences.includeQuery();
+        boolean initialUseResultTitle = ExportPreferences.useResultTitleAsSheetName();
         boolean initialReveal = ExportPreferences.revealAfterExport();
         onlyNonEmptyBox.setSelected(initialOnlyNonEmpty);
         querySheetBox.setSelected(initialIncludeQuery);
+        useResultTitleBox.setSelected(initialUseResultTitle);
         revealAfterExportBox.setSelected(initialReveal);
 
+        ResultTabs.Scope focusScope = resolveFocusScope(results, focused, activeScope);
         var entries = results.stream().map(result -> RowEntry.from(result, false)).toList();
         // Default: all data sources and consoles start hidden until checked on the left tree.
-        this.model = new ResultsModel(entries, Set.of(), initialOnlyNonEmpty, initialIncludeQuery);
+        this.model = new ResultsModel(entries, Set.of(), initialOnlyNonEmpty, initialIncludeQuery, initialUseResultTitle);
         this.table = new JBTable(model);
-        this.scopeFilter = new ScopeFilterPanel(results, model::setVisibleScopes);
+        this.scopeFilter = new ScopeFilterPanel(results, focusScope, this::onVisibleScopesChanged);
         addUiListeners();
         setTitle("导出查询结果到 Excel");
         setOKButtonText("保存 Excel");
@@ -91,9 +105,95 @@ final class ExportDialog extends DialogWrapper {
         updateSelectionState();
     }
 
+    private static @Nullable ResultTabs.Scope resolveFocusScope(List<ResultTabs.Result> results,
+                                                                @Nullable DataGrid focused,
+                                                                @Nullable ResultTabs.Scope activeScope) {
+        if (focused != null) {
+            for (var result : results) {
+                if (result.grid() == focused) {
+                    return result.scope();
+                }
+            }
+        }
+        return activeScope;
+    }
+
+    private void onVisibleScopesChanged(Set<ResultTabs.Scope> scopes) {
+        model.setVisibleScopes(scopes);
+        if (!userEditedOutputPath) {
+            updateSuggestedOutputFileName(scopes);
+        }
+    }
+
+    private void updateSuggestedOutputFileName(Set<ResultTabs.Scope> scopes) {
+        String suggested = suggestFileName(scopes, initialTimestamp);
+        Path currentDir;
+        try {
+            Path current = Path.of(output.getText().strip());
+            currentDir = current.getParent() != null ? current.getParent() : resolveInitialDirectory();
+        } catch (InvalidPathException exception) {
+            currentDir = resolveInitialDirectory();
+        }
+        setOutputTextProgrammatically(currentDir.resolve(suggested).toString());
+    }
+
+    private void setOutputTextProgrammatically(String text) {
+        updatingOutputProgrammatically = true;
+        try {
+            output.setText(text);
+        } finally {
+            updatingOutputProgrammatically = false;
+        }
+    }
+
+    static String suggestFileName(Set<ResultTabs.Scope> visibleScopes, String timestamp) {
+        String base = "查询结果";
+        if (visibleScopes != null && visibleScopes.size() == 1) {
+            var scope = visibleScopes.iterator().next();
+            String candidate = scope.isTableGroup() ? scope.sourceName() : scope.consoleName();
+            if (candidate != null) {
+                String stripped = candidate.strip();
+                if (stripped.toLowerCase(Locale.ROOT).endsWith(".sql") && stripped.length() > 4) {
+                    stripped = stripped.substring(0, stripped.length() - 4).strip();
+                }
+                String cleaned = sanitizeFileNameBase(stripped);
+                if (!cleaned.isEmpty()) {
+                    base = cleaned;
+                }
+            }
+        }
+        return base + "_" + timestamp + ".xlsx";
+    }
+
+    private static String sanitizeFileNameBase(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "";
+        }
+        var builder = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (ch < 32 || "<>:\"/\\|?*".indexOf(ch) >= 0) {
+                builder.append('_');
+            } else {
+                builder.append(ch);
+            }
+        }
+        String result = builder.toString().strip();
+        while (result.endsWith(".") || result.endsWith(" ")) {
+            result = result.substring(0, result.length() - 1);
+        }
+        if (result.length() > 60) {
+            result = result.substring(0, 60).strip();
+        }
+        return result;
+    }
+
     private void addUiListeners() {
         table.putClientProperty("terminateEditOnFocusLost", true);
-        table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
+        table.setDragEnabled(true);
+        table.setDropMode(DropMode.INSERT_ROWS);
+        table.setTransferHandler(new RowReorderTransferHandler());
         table.getEmptyText().setText("请在左侧勾选要导出的数据源或对话");
         table.getColumnModel().getColumn(0).setMaxWidth(JBUI.scale(58));
         table.getColumnModel().getColumn(1).setPreferredWidth(JBUI.scale(166));
@@ -108,10 +208,10 @@ final class ExportDialog extends DialogWrapper {
             }
         });
 
-        moveUpButton.setToolTipText("将选中行上移 (Alt+Up)");
-        moveDownButton.setToolTipText("将选中行下移 (Alt+Down)");
-        moveUpButton.addActionListener(event -> moveSelectedRow(-1));
-        moveDownButton.addActionListener(event -> moveSelectedRow(1));
+        moveUpButton.setToolTipText("将选中行上移 (Alt+Up)，支持多选与拖拽排序");
+        moveDownButton.setToolTipText("将选中行下移 (Alt+Down)，支持多选与拖拽排序");
+        moveUpButton.addActionListener(event -> moveSelectedRows(-1));
+        moveDownButton.addActionListener(event -> moveSelectedRows(1));
 
         var inputMap = table.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT);
         var actionMap = table.getActionMap();
@@ -119,14 +219,14 @@ final class ExportDialog extends DialogWrapper {
         actionMap.put("moveRowUp", new AbstractAction() {
             @Override
             public void actionPerformed(ActionEvent e) {
-                moveSelectedRow(-1);
+                moveSelectedRows(-1);
             }
         });
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_DOWN, InputEvent.ALT_DOWN_MASK), "moveRowDown");
         actionMap.put("moveRowDown", new AbstractAction() {
             @Override
             public void actionPerformed(ActionEvent e) {
-                moveSelectedRow(1);
+                moveSelectedRows(1);
             }
         });
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_SPACE, 0), "toggleRowSelection");
@@ -136,14 +236,23 @@ final class ExportDialog extends DialogWrapper {
                 if (table.isEditing()) {
                     return;
                 }
-                int row = table.getSelectedRow();
-                if (row >= 0 && model.isCellEditable(row, 0)) {
-                    boolean current = Boolean.TRUE.equals(model.getValueAt(row, 0));
-                    model.setValueAt(!current, row, 0);
-                    if (row < table.getRowCount()) {
-                        table.setRowSelectionInterval(row, row);
+                int[] selected = table.getSelectedRows();
+                if (selected.length == 0) {
+                    return;
+                }
+                boolean anyUnchecked = false;
+                for (int row : selected) {
+                    if (model.isCellEditable(row, 0) && !Boolean.TRUE.equals(model.getValueAt(row, 0))) {
+                        anyUnchecked = true;
+                        break;
                     }
                 }
+                for (int row : selected) {
+                    if (model.isCellEditable(row, 0)) {
+                        model.setValueAt(anyUnchecked, row, 0);
+                    }
+                }
+                restoreRowSelection(selected);
             }
         });
 
@@ -158,10 +267,19 @@ final class ExportDialog extends DialogWrapper {
 
         onlyNonEmptyBox.addActionListener(event -> model.setOnlyNonEmpty(onlyNonEmptyBox.isSelected()));
         querySheetBox.addActionListener(event -> model.setIncludeQuery(querySheetBox.isSelected()));
+        useResultTitleBox.addActionListener(event -> model.setUseResultTitleAsSheetName(useResultTitleBox.isSelected()));
 
         Path defaultDirectory = resolveInitialDirectory();
-        String defaultName = "查询结果_" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")) + ".xlsx";
-        output.setText(defaultDirectory.resolve(defaultName).toString());
+        String defaultName = suggestFileName(Set.of(), initialTimestamp);
+        setOutputTextProgrammatically(defaultDirectory.resolve(defaultName).toString());
+        output.getTextField().getDocument().addDocumentListener(new DocumentAdapter() {
+            @Override
+            protected void textChanged(@NotNull DocumentEvent event) {
+                if (!updatingOutputProgrammatically) {
+                    userEditedOutputPath = true;
+                }
+            }
+        });
         Path fallbackDirectory = FileSystemView.getFileSystemView().getDefaultDirectory().toPath();
         output.addActionListener(event -> chooseDestination(fallbackDirectory, defaultName));
         installFileNameSelection(output.getTextField());
@@ -259,24 +377,36 @@ final class ExportDialog extends DialogWrapper {
         return trimmed.startsWith("\\\\") || trimmed.startsWith("//");
     }
 
-    private void moveSelectedRow(int delta) {
+    private void moveSelectedRows(int delta) {
         if (table.isEditing() && !table.getCellEditor().stopCellEditing()) {
             return;
         }
-        int selected = table.getSelectedRow();
-        if (selected < 0) {
+        int[] selected = table.getSelectedRows();
+        if (selected.length == 0) {
             return;
         }
-        int target = model.move(selected, delta);
-        if (target >= 0 && target < table.getRowCount()) {
-            table.setRowSelectionInterval(target, target);
-            table.scrollRectToVisible(table.getCellRect(target, 0, true));
+        int[] targets = model.move(selected, delta);
+        restoreRowSelection(targets);
+        if (targets.length > 0) {
+            int anchor = delta < 0 ? targets[0] : targets[targets.length - 1];
+            if (anchor >= 0 && anchor < table.getRowCount()) {
+                table.scrollRectToVisible(table.getCellRect(anchor, 0, true));
+            }
         }
         updateMoveButtons();
     }
 
+    private void restoreRowSelection(int[] rows) {
+        table.clearSelection();
+        for (int row : rows) {
+            if (row >= 0 && row < table.getRowCount()) {
+                table.addRowSelectionInterval(row, row);
+            }
+        }
+    }
+
     private void updateMoveButtons() {
-        int selected = table.getSelectedRow();
+        int[] selected = table.getSelectedRows();
         moveUpButton.setEnabled(model.canMove(selected, -1));
         moveDownButton.setEnabled(model.canMove(selected, 1));
     }
@@ -333,6 +463,7 @@ final class ExportDialog extends DialogWrapper {
         var options = new JPanel(new FlowLayout(FlowLayout.LEADING, JBUI.scale(10), 0));
         options.add(onlyNonEmptyBox);
         options.add(querySheetBox);
+        options.add(useResultTitleBox);
         options.add(revealAfterExportBox);
 
         var location = new JPanel(new BorderLayout(JBUI.scale(8), 0));
@@ -436,6 +567,10 @@ final class ExportDialog extends DialogWrapper {
         return querySheetBox.isSelected();
     }
 
+    boolean useResultTitleAsSheetName() {
+        return useResultTitleBox.isSelected();
+    }
+
     boolean onlyNonEmpty() {
         return onlyNonEmptyBox.isSelected();
     }
@@ -467,15 +602,22 @@ final class ExportDialog extends DialogWrapper {
         private String searchQuery = "";
         private boolean onlyNonEmpty;
         private boolean includeQuery;
+        private boolean useResultTitleAsSheetName;
 
         ResultsModel(List<RowEntry> entries, boolean onlyNonEmpty, boolean includeQuery) {
-            this(entries, allScopesOf(entries), onlyNonEmpty, includeQuery);
+            this(entries, allScopesOf(entries), onlyNonEmpty, includeQuery, false);
         }
 
         ResultsModel(List<RowEntry> entries, Set<ResultTabs.Scope> initialScopes,
                      boolean onlyNonEmpty, boolean includeQuery) {
+            this(entries, initialScopes, onlyNonEmpty, includeQuery, false);
+        }
+
+        ResultsModel(List<RowEntry> entries, Set<ResultTabs.Scope> initialScopes,
+                     boolean onlyNonEmpty, boolean includeQuery, boolean useResultTitleAsSheetName) {
             this.onlyNonEmpty = onlyNonEmpty;
             this.includeQuery = includeQuery;
+            this.useResultTitleAsSheetName = useResultTitleAsSheetName;
             this.visibleScopes = Set.copyOf(initialScopes);
             this.allRows = new ArrayList<>(entries.size());
             for (var entry : entries) {
@@ -555,6 +697,14 @@ final class ExportDialog extends DialogWrapper {
             }
         }
 
+        void setUseResultTitleAsSheetName(boolean useResultTitleAsSheetName) {
+            if (this.useResultTitleAsSheetName != useResultTitleAsSheetName) {
+                this.useResultTitleAsSheetName = useResultTitleAsSheetName;
+                recomputeResolutions();
+                fireTableDataChanged();
+            }
+        }
+
         void setSelected(boolean selected) {
             for (var row : rows) {
                 row.selected = selected && isEligible(row);
@@ -568,21 +718,110 @@ final class ExportDialog extends DialogWrapper {
             return visibleIndex >= 0 && visibleIndex < rows.size() && target >= 0 && target < rows.size();
         }
 
-        int move(int visibleIndex, int delta) {
-            if (!canMove(visibleIndex, delta)) {
-                return visibleIndex;
+        boolean canMove(int[] visibleIndices, int delta) {
+            if (visibleIndices == null || visibleIndices.length == 0 || delta == 0) {
+                return false;
             }
-            var current = rows.get(visibleIndex);
-            var neighbor = rows.get(visibleIndex + delta);
+            int[] sorted = visibleIndices.clone();
+            Arrays.sort(sorted);
+            if (sorted[0] < 0 || sorted[sorted.length - 1] >= rows.size()) {
+                return false;
+            }
+            return delta < 0 ? sorted[0] + delta >= 0 : sorted[sorted.length - 1] + delta < rows.size();
+        }
+
+        int move(int visibleIndex, int delta) {
+            int[] moved = move(new int[]{visibleIndex}, delta);
+            return moved.length == 1 ? moved[0] : visibleIndex;
+        }
+
+        int[] move(int[] visibleIndices, int delta) {
+            if (!canMove(visibleIndices, delta)) {
+                return visibleIndices == null ? new int[0] : visibleIndices.clone();
+            }
+            int[] sorted = visibleIndices.clone();
+            Arrays.sort(sorted);
+            int[] updated = new int[sorted.length];
+            if (delta < 0) {
+                for (int i = 0; i < sorted.length; i++) {
+                    int idx = sorted[i];
+                    swapVisibleRows(idx, idx - 1);
+                    updated[i] = idx - 1;
+                }
+            } else {
+                for (int i = sorted.length - 1; i >= 0; i--) {
+                    int idx = sorted[i];
+                    swapVisibleRows(idx, idx + 1);
+                    updated[i] = idx + 1;
+                }
+            }
+            rebuildVisibleRows();
+            return updated;
+        }
+
+        int[] moveTo(int[] visibleIndices, int insertVisibleIndex) {
+            if (visibleIndices == null || visibleIndices.length == 0 || rows.isEmpty()) {
+                return new int[0];
+            }
+            int[] sorted = Arrays.stream(visibleIndices)
+                    .filter(i -> i >= 0 && i < rows.size())
+                    .distinct()
+                    .sorted()
+                    .toArray();
+            if (sorted.length == 0) {
+                return new int[0];
+            }
+            int clampedInsert = Math.max(0, Math.min(rows.size(), insertVisibleIndex));
+            var movingSet = new HashSet<ResultRow>();
+            var movingList = new ArrayList<ResultRow>(sorted.length);
+            int beforeCount = 0;
+            for (int idx : sorted) {
+                ResultRow row = rows.get(idx);
+                movingSet.add(row);
+                movingList.add(row);
+                if (idx < clampedInsert) {
+                    beforeCount++;
+                }
+            }
+            var remainingVisible = new ArrayList<ResultRow>(rows.size() - sorted.length);
+            for (var row : rows) {
+                if (!movingSet.contains(row)) {
+                    remainingVisible.add(row);
+                }
+            }
+            int adjustedInsert = Math.max(0, Math.min(remainingVisible.size(), clampedInsert - beforeCount));
+            var reorderedVisible = new ArrayList<ResultRow>(rows.size());
+            reorderedVisible.addAll(remainingVisible.subList(0, adjustedInsert));
+            reorderedVisible.addAll(movingList);
+            reorderedVisible.addAll(remainingVisible.subList(adjustedInsert, remainingVisible.size()));
+
+            // Place reordered visible rows back into their exact slots in allRows so hidden rows stay in place.
+            var visibleSlotSet = new HashSet<>(rows);
+            int nextVisible = 0;
+            for (int i = 0; i < allRows.size(); i++) {
+                if (visibleSlotSet.contains(allRows.get(i))) {
+                    allRows.set(i, reorderedVisible.get(nextVisible++));
+                }
+            }
+            rebuildVisibleRows();
+            int[] newSelection = new int[movingList.size()];
+            for (int i = 0; i < movingList.size(); i++) {
+                newSelection[i] = adjustedInsert + i;
+            }
+            return newSelection;
+        }
+
+        private void swapVisibleRows(int firstVisible, int secondVisible) {
+            var current = rows.get(firstVisible);
+            var neighbor = rows.get(secondVisible);
             int currentAll = allRows.indexOf(current);
             int neighborAll = allRows.indexOf(neighbor);
-            if (currentAll < 0 || neighborAll < 0) {
-                return visibleIndex;
+            if (currentAll >= 0 && neighborAll >= 0) {
+                allRows.set(currentAll, neighbor);
+                allRows.set(neighborAll, current);
+                rows.set(firstVisible, neighbor);
+                rows.set(secondVisible, current);
             }
-            allRows.set(currentAll, neighbor);
-            allRows.set(neighborAll, current);
-            rebuildVisibleRows();
-            return visibleIndex + delta;
         }
 
         private List<ResultRow> filterVisibleRows() {
@@ -614,6 +853,13 @@ final class ExportDialog extends DialogWrapper {
                     || row.sheet.toLowerCase(Locale.ROOT).contains(searchQuery);
         }
 
+        private String defaultSheetName(ResultRow row, int seq) {
+            if (useResultTitleAsSheetName && row.entry.title() != null && !row.entry.title().isBlank()) {
+                return row.entry.title().strip();
+            }
+            return Integer.toString(seq);
+        }
+
         private void recomputeResolutions() {
             var usedNames = new HashSet<String>();
             if (includeQuery) {
@@ -623,7 +869,7 @@ final class ExportDialog extends DialogWrapper {
             for (var row : rows) {
                 if (isIncluded(row)) {
                     seq++;
-                    String raw = row.sheet.isEmpty() ? Integer.toString(seq) : row.sheet;
+                    String raw = row.sheet.isEmpty() ? defaultSheetName(row, seq) : row.sheet;
                     row.resolution = SheetNameRules.resolveDetailed(raw, usedNames);
                 } else {
                     row.resolution = null;
@@ -643,7 +889,7 @@ final class ExportDialog extends DialogWrapper {
             var selected = new ArrayList<Selection>();
             for (var row : rows) {
                 if (isIncluded(row)) {
-                    String name = row.sheet.isEmpty() ? Integer.toString(selected.size() + 1) : row.sheet;
+                    String name = row.sheet.isEmpty() ? defaultSheetName(row, selected.size() + 1) : row.sheet;
                     selected.add(new Selection(row.entry.result(), name, row.entry.rowCount()));
                 }
             }
@@ -710,6 +956,9 @@ final class ExportDialog extends DialogWrapper {
             if (!row.sheet.isEmpty() || !isIncluded(row)) {
                 return row.sheet;
             }
+            if (useResultTitleAsSheetName) {
+                return defaultSheetName(row, 1);
+            }
             int number = 1;
             for (int i = 0; i < rowIndex; i++) {
                 if (isIncluded(rows.get(i))) {
@@ -739,6 +988,67 @@ final class ExportDialog extends DialogWrapper {
                     recomputeResolutions();
                     fireTableDataChanged();
                 }
+            }
+        }
+    }
+
+    private final class RowReorderTransferHandler extends TransferHandler {
+        private final DataFlavor rowsFlavor = new DataFlavor(int[].class, "ExcelMergeRows");
+
+        @Override
+        public int getSourceActions(JComponent c) {
+            return MOVE;
+        }
+
+        @Override
+        protected @Nullable Transferable createTransferable(JComponent c) {
+            if (table.isEditing() && !table.getCellEditor().stopCellEditing()) {
+                return null;
+            }
+            int[] rows = table.getSelectedRows();
+            if (rows.length == 0) {
+                return null;
+            }
+            return new Transferable() {
+                @Override
+                public DataFlavor[] getTransferDataFlavors() {
+                    return new DataFlavor[]{rowsFlavor};
+                }
+
+                @Override
+                public boolean isDataFlavorSupported(DataFlavor flavor) {
+                    return rowsFlavor.equals(flavor);
+                }
+
+                @Override
+                public Object getTransferData(DataFlavor flavor) throws UnsupportedFlavorException {
+                    if (!rowsFlavor.equals(flavor)) {
+                        throw new UnsupportedFlavorException(flavor);
+                    }
+                    return rows;
+                }
+            };
+        }
+
+        @Override
+        public boolean canImport(TransferSupport support) {
+            return support.isDrop() && support.isDataFlavorSupported(rowsFlavor);
+        }
+
+        @Override
+        public boolean importData(TransferSupport support) {
+            if (!canImport(support)) {
+                return false;
+            }
+            try {
+                int[] sourceRows = (int[]) support.getTransferable().getTransferData(rowsFlavor);
+                var dropLocation = (JTable.DropLocation) support.getDropLocation();
+                int[] newSelection = model.moveTo(sourceRows, dropLocation.getRow());
+                restoreRowSelection(newSelection);
+                updateMoveButtons();
+                return newSelection.length > 0;
+            } catch (Exception ignored) {
+                return false;
             }
         }
     }

@@ -115,5 +115,76 @@ final class ResultsModelTest {
             assertTrue(ExportResultsAction.describeError(new NoSuchFileException(p.toString()), p).contains("不存在"),
                     "NoSuchFileException hint");
         });
+
+        test("ScopeFilterPanel.sortDistinctScopes sorts sources and consoles naturally with tables last", () -> {
+            var s10 = new ResultTabs.Scope("ds1", "db_10", "c1", "console_1");
+            var s2c10 = new ResultTabs.Scope("ds2", "db_2", "c10", "console_10");
+            var s2c2 = new ResultTabs.Scope("ds2", "db_2", "c2", "console_2");
+            var s2tbl = new ResultTabs.Scope("ds2", "db_2", "tables:ds2", "表 / 视图");
+            var s2c1 = new ResultTabs.Scope("ds2", "db_2", "c1", "console_1");
+
+            var sorted = ScopeFilterPanel.sortDistinctScopes(List.of(s10, s2tbl, s2c10, s2c2, s2c1, s2c2));
+            assertEquals(List.of(s2c1, s2c2, s2c10, s2tbl, s10), sorted, "natural order with table group last");
+
+            var filtered = ScopeFilterPanel.filterScopes(sorted, "console_10");
+            assertEquals(List.of(s2c10), filtered, "filter by console name");
+            assertEquals(List.of(s10), ScopeFilterPanel.filterScopes(sorted, "DB_10"), "filter by source name case-insensitively");
+        });
+
+        test("ResultsModel supports switching between sequence and result-title sheet naming", () -> {
+            var e1 = new ExportDialog.RowEntry(null, scopeA, "orders", null, 5, true);
+            var e2 = new ExportDialog.RowEntry(null, scopeA, "orders", null, 8, true);
+            var model = new ExportDialog.ResultsModel(List.of(e1, e2), false, false);
+
+            assertEquals("1", model.getValueAt(0, 4), "default sequence 1");
+            assertEquals("2", model.getValueAt(1, 4), "default sequence 2");
+
+            model.setUseResultTitleAsSheetName(true);
+            assertEquals("orders", model.getValueAt(0, 4), "uses result title for row 0");
+            assertEquals("orders", model.getValueAt(1, 4), "uses result title for row 1");
+            assertTrue(((String) model.getValueAt(1, 5)).contains("orders (2)"), "duplicate title preview shown");
+
+            model.setValueAt("自定义表", 0, 4);
+            model.setUseResultTitleAsSheetName(false);
+            assertEquals("自定义表", model.getValueAt(0, 4), "manual edit preserved when toggling mode");
+            assertEquals("2", model.getValueAt(1, 4), "auto row reverts to sequence");
+        });
+
+        test("ResultsModel supports multi-row move and drag-drop moveTo", () -> {
+            var e1 = new ExportDialog.RowEntry(null, scopeA, "r1", null, 1, true);
+            var e2 = new ExportDialog.RowEntry(null, scopeA, "r2", null, 2, true);
+            var e3 = new ExportDialog.RowEntry(null, scopeA, "r3", null, 3, true);
+            var e4 = new ExportDialog.RowEntry(null, scopeA, "r4", null, 4, true);
+            var model = new ExportDialog.ResultsModel(List.of(e1, e2, e3, e4), false, false);
+
+            assertTrue(model.canMove(new int[]{1, 2}, -1), "can move middle rows up");
+            int[] movedUp = model.move(new int[]{1, 2}, -1);
+            assertEquals(0, movedUp[0], "first moved index");
+            assertEquals(1, movedUp[1], "second moved index");
+            assertEquals("r2", model.getValueAt(0, 2), "r2 moved to 0");
+            assertEquals("r3", model.getValueAt(1, 2), "r3 moved to 1");
+            assertEquals("r1", model.getValueAt(2, 2), "r1 shifted to 2");
+
+            int[] dropped = model.moveTo(new int[]{0, 1}, 4);
+            assertEquals(2, dropped[0], "dropped block starts at 2");
+            assertEquals(3, dropped[1], "dropped block ends at 3");
+            assertEquals("r1", model.getValueAt(0, 2), "r1 at 0");
+            assertEquals("r4", model.getValueAt(1, 2), "r4 at 1");
+            assertEquals("r2", model.getValueAt(2, 2), "r2 at 2");
+            assertEquals("r3", model.getValueAt(3, 2), "r3 at 3");
+        });
+
+        test("ExportDialog.suggestFileName derives clean filename from single scope", () -> {
+            var sqlScope = new ResultTabs.Scope("ds1", "ProdDB", "c1", "月度核对:2026.sql");
+            assertEquals("月度核对_2026_20261210_113000.xlsx",
+                    ExportDialog.suggestFileName(Set.of(sqlScope), "20261210_113000"),
+                    "strips .sql and sanitizes illegal chars");
+            assertEquals("Analytics_20261210_113000.xlsx",
+                    ExportDialog.suggestFileName(Set.of(scopeB), "20261210_113000"),
+                    "table group uses source name");
+            assertEquals("查询结果_20261210_113000.xlsx",
+                    ExportDialog.suggestFileName(Set.of(scopeA, scopeB), "20261210_113000"),
+                    "multiple scopes fall back to default prefix");
+        });
     }
 }
