@@ -1,9 +1,28 @@
 <idea-plugin>
-    <id>local.excelmerge.datagrip</id>
+    <id>io.github.xdfaaa.excelmerge.datagrip</id>
     <name>Excel Merge for DataGrip</name>
     <version>1.4.0</version>
-    <vendor>Local</vendor>
-    <description>Export selected, fully loaded DataGrip query results and table views to one Excel workbook.</description>
+    <vendor url="https://github.com/XDFAAA/Excel_Merge">XDFAAA</vendor>
+    <description><![CDATA[
+        <p>Export multiple open DataGrip query results and table/view tabs into a single, ready-to-share <code>.xlsx</code> Excel workbook with one click.</p>
+        <h3>Key Features</h3>
+        <ul>
+            <li><b>Multi-tab Merge:</b> Select query results and table views across multiple data sources and consoles into one multi-sheet workbook.</li>
+            <li><b>Ready-to-Deliver Formatting:</b> Frozen header row, AutoFilter, clean header styling, zebra striping, and auto-adjusted column widths for both English and CJK text.</li>
+            <li><b>Analysis-Grade Data Fidelity:</b> Native Excel dates (&gt;= 1900-01-01) for pivot grouping, scientific-notation protection for 11–15 digit integers, text preservation for 16+ digit IDs/numbers, and automatic header deduplication.</li>
+            <li><b>Traceable Query Summary Sheet:</b> Automatically appends a <code>Query</code> sheet with clickable hyperlinks to each sheet, source metadata, row counts, and exact per-statement SQL extracted via PSI.</li>
+            <li><b>Zero Extra Queries:</b> Reads only currently loaded grid data without re-running SQL, and warns before exporting incomplete pages, pending edits, or unloaded LOBs.</li>
+        </ul>
+        <p><b>Entry Points:</b> <i>Tools &rarr; 导出查询结果到 Excel</i>, query result toolbar button, or result grid context menu.</p>
+    ]]></description>
+    <change-notes><![CDATA[
+        <h3>1.4.0</h3>
+        <ul>
+            <li>Prepared official JetBrains Marketplace metadata (plugin ID, vendor, description, and plugin icon).</li>
+            <li>Verified compatibility with DataGrip 2026.1 through 2026.3+ (<code>DB-261.*</code> ~ <code>DB-263.*</code>).</li>
+            <li>Includes natural sorting for data sources/consoles, drag-and-drop sheet reordering, native date &amp; long-number protection, and PSI-based SQL summary sheet.</li>
+        </ul>
+    ]]></change-notes>
     <idea-version since-build="261.24374.56"/>
     <depends>com.intellij.modules.platform</depends>
     <depends>com.intellij.database</depends>
