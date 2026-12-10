@@ -1,6 +1,6 @@
 <idea-plugin>
-    <id>io.github.xdfaaa.excelmerge.datagrip</id>
-    <name>Excel Merge for DataGrip</name>
+    <id>io.github.xdfaaa.excelmerge</id>
+    <name>Excel Merge</name>
     <version>1.4.0</version>
     <vendor url="https://github.com/XDFAAA/Excel_Merge">XDFAAA</vendor>
     <description><![CDATA[

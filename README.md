@@ -100,7 +100,7 @@
 A：这是新版 DataGrip 对“从本地磁盘安装插件”的正常安全提醒，**不影响插件正常使用**。点击提示框右上角 `⋮` 选择不再显示即可。后续版本升级只需重新下载新版 `.zip` 覆盖安装。
 
 **Q：从旧版（`v1.3.x` 及之前）升级到 `v1.4.0+` 需要注意什么？**  
-A：为配合上架 JetBrains 官方插件市场，`v1.4.0` 起启用了正式插件 ID（`io.github.xdfaaa.excelmerge.datagrip`）。如果之前装过旧版离线包，建议先在 **Settings → Plugins** 中卸载旧版，再安装新版 `.zip`。
+A：为配合上架 JetBrains 官方插件市场，`v1.4.0` 起启用了正式插件 ID（`io.github.xdfaaa.excelmerge`）。如果之前装过旧版离线包，建议先在 **Settings → Plugins** 中卸载旧版，再安装新版 `.zip`。
 
 ---
 
