@@ -58,8 +58,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 final class ExportDialog extends DialogWrapper {
+    private static final Pattern WINDOWS_RESERVED_NAME =
+            Pattern.compile("^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\..*)?$");
     private final Project project;
     private final ResultsModel model;
     private final JBTable table;
@@ -150,7 +153,7 @@ final class ExportDialog extends DialogWrapper {
         String base = "查询结果";
         if (visibleScopes != null && visibleScopes.size() == 1) {
             var scope = visibleScopes.iterator().next();
-            String candidate = scope.isTableGroup() ? scope.sourceName() : scope.consoleName();
+            String candidate = scope.consoleName();
             if (candidate != null) {
                 String stripped = candidate.strip();
                 if (stripped.toLowerCase(Locale.ROOT).endsWith(".sql") && stripped.length() > 4) {
@@ -257,7 +260,8 @@ final class ExportDialog extends DialogWrapper {
         });
 
         searchField.getTextEditor().getEmptyText().setText("筛选结果 / 数据源 / Sheet 名");
-        searchField.setPreferredSize(JBUI.size(210, 28));
+        searchField.setMinimumSize(JBUI.size(240, 28));
+        searchField.setPreferredSize(JBUI.size(260, 28));
         searchField.addDocumentListener(new DocumentAdapter() {
             @Override
             protected void textChanged(@NotNull DocumentEvent event) {
@@ -412,14 +416,15 @@ final class ExportDialog extends DialogWrapper {
     }
 
     private void updateSelectionState() {
-        int selected = model.selectedCount();
+        int visibleSelected = model.selectedCount();
         int hidden = model.hiddenSelectedCount();
-        String summary = "显示 " + model.getRowCount() + " 条，已选 " + selected + " 条";
+        int totalSelected = visibleSelected + hidden;
+        String summary = "显示 " + model.getRowCount() + " 条，已选 " + totalSelected + " 条";
         if (hidden > 0) {
-            summary += "（另有 " + hidden + " 条已选被筛选隐藏）";
+            summary += "（其中 " + hidden + " 条被筛选隐藏）";
         }
         resultCount.setText(summary);
-        setOKActionEnabled(selected > 0);
+        setOKActionEnabled(model.hasSelection());
         updateMoveButtons();
     }
 
@@ -488,6 +493,14 @@ final class ExportDialog extends DialogWrapper {
         return scopeFilter;
     }
 
+    static boolean isReservedWindowsFileName(@Nullable String fileName) {
+        if (fileName == null) {
+            return false;
+        }
+        String trimmed = fileName.strip();
+        return !trimmed.isEmpty() && WINDOWS_RESERVED_NAME.matcher(trimmed).matches();
+    }
+
     @Override
     protected @Nullable ValidationInfo doValidate() {
         if (!model.hasSelection()) {
@@ -495,6 +508,9 @@ final class ExportDialog extends DialogWrapper {
         }
         try {
             Path path = outputPath();
+            if (isReservedWindowsFileName(path.getFileName().toString())) {
+                return new ValidationInfo("文件名不能使用 Windows 系统保留名称（如 CON、NUL、COM1）", output.getTextField());
+            }
             if (path.getParent() == null || !Files.isDirectory(path.getParent()) || Files.isDirectory(path)) {
                 return new ValidationInfo("请选择有效的 Excel 文件位置（父目录须已存在）", output.getTextField());
             }
@@ -636,11 +652,15 @@ final class ExportDialog extends DialogWrapper {
         }
 
         boolean hasSelection() {
-            return rows.stream().anyMatch(this::isIncluded);
+            return allRows.stream().anyMatch(this::isIncluded);
         }
 
         int selectedCount() {
             return (int) rows.stream().filter(this::isIncluded).count();
+        }
+
+        int totalSelectedCount() {
+            return (int) allRows.stream().filter(this::isIncluded).count();
         }
 
         int hiddenSelectedCount() {
@@ -866,12 +886,14 @@ final class ExportDialog extends DialogWrapper {
                 usedNames.add(SheetNameRules.QUERY_SHEET.toLowerCase(Locale.ROOT));
             }
             int seq = 0;
-            for (var row : rows) {
+            for (var row : allRows) {
                 if (isIncluded(row)) {
                     seq++;
+                    row.autoSequence = seq;
                     String raw = row.sheet.isEmpty() ? defaultSheetName(row, seq) : row.sheet;
                     row.resolution = SheetNameRules.resolveDetailed(raw, usedNames);
                 } else {
+                    row.autoSequence = 0;
                     row.resolution = null;
                 }
             }
@@ -887,7 +909,7 @@ final class ExportDialog extends DialogWrapper {
 
         List<Selection> selectedResults() {
             var selected = new ArrayList<Selection>();
-            for (var row : rows) {
+            for (var row : allRows) {
                 if (isIncluded(row)) {
                     String name = row.sheet.isEmpty() ? defaultSheetName(row, selected.size() + 1) : row.sheet;
                     selected.add(new Selection(row.entry.result(), name, row.entry.rowCount()));
@@ -959,13 +981,7 @@ final class ExportDialog extends DialogWrapper {
             if (useResultTitleAsSheetName) {
                 return defaultSheetName(row, 1);
             }
-            int number = 1;
-            for (int i = 0; i < rowIndex; i++) {
-                if (isIncluded(rows.get(i))) {
-                    number++;
-                }
-            }
-            return Integer.toString(number);
+            return Integer.toString(row.autoSequence);
         }
 
         @Override
@@ -1057,6 +1073,7 @@ final class ExportDialog extends DialogWrapper {
         final RowEntry entry;
         boolean selected;
         String sheet = "";
+        int autoSequence;
         @Nullable SheetNameRules.Resolution resolution;
 
         ResultRow(RowEntry entry) {

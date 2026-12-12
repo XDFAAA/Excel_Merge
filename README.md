@@ -5,7 +5,7 @@
 **一键将 DataGrip 中多个已打开的数据源对话或 SQL 脚本查询结果，合并导出为一份可直接交付的 `.xlsx` Excel 工作簿。**
 
 [![DataGrip](https://img.shields.io/badge/DataGrip-2026.1%2B%20(261.*%20~%20263.*%2B)-000000?logo=datagrip&logoColor=white)](#快速安装3-步上手)
-[![Release](https://img.shields.io/badge/version-1.4.1-3574F0)](https://github.com/XDFAAA/Excel_Merge/releases/latest)
+[![Release](https://img.shields.io/badge/version-1.4.2-3574F0)](https://github.com/XDFAAA/Excel_Merge/releases/latest)
 [![Download](https://img.shields.io/badge/Download-GitHub%20Releases-217346?logo=github&logoColor=white)](https://github.com/XDFAAA/Excel_Merge/releases/latest)
 
 [快速安装](#-快速安装3-步上手) · [效果预览](#-界面与导出效果) · [核心亮点](#-核心亮点) · [使用指南](#-使用指南) · [常见问题](#-常见问题) · [开发者指南](#-开发者指南)
@@ -154,6 +154,6 @@ Excel_Merge/
 ### 跨版本兼容设计
 
 - **`plugin.xml`**：仅声明 `since-build="261.24374.56"` 而不锁死 `until-build`，兼容 DataGrip 2026.1+ 后续小版本与大版本更新。
-- **`ResultTabs.gridFromContent`**：针对 DataGrip 2026.3 将 `intellij.database.grid.impl` 设为内部模块（`visibility="internal"`）导致跨模块反射受限的变更，优先通过公开模块 `intellij.grid.impl` 中的 `GridMainPanel` / `DataGridContainer` 组件树直接提取 `DataGrid`，并保留 `GRID_KEY` 与旧版反射作为兜底，同时在 `addGrid` 中仅保留 `ConsoleGridDataHookUp`（过滤表/视图标签页），保证同一 JAR 包在 2026.1～2026.3+ 均可稳定识别所有已打开对话与脚本的查询结果。
+- **`ResultTabs.gridFromContent` / `isContentAlive`**：针对 DataGrip 2026.3 的两项架构变更——① `intellij.database.grid.impl` 设为内部模块（`visibility="internal"`），② 统一输出工具窗口（`DatabaseOutputToolWindowService`）切换对话时会将非当前对话的 `Content` 临时从 `ContentManager` 摘除导致 `content.isValid()` 为 `false`——改用公开模块 `intellij.grid.impl` 的 `GridMainPanel` / `DataGridContainer` 组件树提取 `DataGrid`，并以 `!Disposer.isDisposed(content)` 判断结果标签存活，同时在 `addGrid` 中仅保留 `ConsoleGridDataHookUp`（过滤表/视图标签页），保证 2026.1～2026.3+ 均可稳定识别所有已打开对话与脚本的查询结果。
 
 </details>

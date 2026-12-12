@@ -17,12 +17,12 @@ import com.intellij.database.editor.DataGridContainer;
 import com.intellij.database.extractors.DatabaseObjectFormatterConfig;
 import com.intellij.database.extractors.ObjectFormatter;
 import com.intellij.database.extractors.ObjectFormatterMode;
-import com.intellij.database.remote.jdbc.LobInfo;
 import com.intellij.database.run.ReservedCellValue;
 import com.intellij.database.run.session.LogView;
 import com.intellij.database.run.ui.DataAccessType;
 import com.intellij.database.run.ui.grid.GridMainPanel;
 import com.intellij.execution.ui.RunnerLayoutUi;
+import com.intellij.openapi.Disposable;
 import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
@@ -33,8 +33,12 @@ import java.awt.Container;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.text.Collator;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -46,9 +50,16 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 final class ResultTabs {
+    private static final int SNAPSHOT_CHUNK_ROWS = 2_000;
+    private static final String LOB_INFO_CLASS_NAME = "com.intellij.database.remote.jdbc.LobInfo";
+    private static final Map<Class<?>, Optional<Method>> LOB_TRUNCATED_CACHE = new ConcurrentHashMap<>();
     private static final DatabaseObjectFormatterConfig XLSX_FORMAT =
             new DatabaseObjectFormatterConfig(ObjectFormatterMode.DEFAULT);
     private static final ThreadLocal<Collator> NATURAL_COLLATOR = ThreadLocal.withInitial(() -> {
@@ -68,10 +79,6 @@ final class ResultTabs {
         int bySourceId = a.sourceId().compareTo(b.sourceId());
         if (bySourceId != 0) {
             return bySourceId;
-        }
-        int byTableGroup = Boolean.compare(a.isTableGroup(), b.isTableGroup());
-        if (byTableGroup != 0) {
-            return byTableGroup;
         }
         int byConsoleName = compareNatural(a.consoleName(), b.consoleName());
         if (byConsoleName != 0) {
@@ -98,9 +105,9 @@ final class ResultTabs {
                 if (client instanceof JdbcConsole console) {
                     addConsole(console, visitedConsoles, results);
                 }
-                addView(views.getClientViewIfAny(client), client, results);
+                addView(project, views.getClientViewIfAny(client), client, results);
             }
-            addView(views.getViewIfAny(session), null, results);
+            addView(project, views.getViewIfAny(session), null, results);
         }
         for (var editor : editorManager.getAllEditors()) {
             var grid = editor instanceof DataGridContainer container
@@ -227,12 +234,82 @@ final class ResultTabs {
                 file == null ? sessionName : SessionsUtil.getClientTitle(file));
     }
 
-    private static void addView(LogView<?> view, DatabaseSessionClientWithFile client, Map<String, Result> results) {
-        RunnerLayoutUi layout = view != null && view.isValid() ? view.getUi() : null;
+    static Scope currentOutputScope(Project project) {
+        if (project == null || OUTPUT_TOOL_WINDOW_BRIDGE == null) {
+            return null;
+        }
+        DatabaseSessionClientWithFile client = OUTPUT_TOOL_WINDOW_BRIDGE.currentClient(project);
+        if (client instanceof JdbcConsole console) {
+            return scopeForConsole(console);
+        }
+        return null;
+    }
+
+    private static final OutputToolWindowBridge OUTPUT_TOOL_WINDOW_BRIDGE = OutputToolWindowBridge.resolve();
+
+    private static void addView(Project project, LogView<?> view, DatabaseSessionClientWithFile client, Map<String, Result> results) {
+        if (view == null || !view.isValid()) {
+            return;
+        }
+        RunnerLayoutUi layout = view.getUi();
         if (layout != null && !layout.isDisposed()) {
             for (Content content : layout.getContents()) {
                 addContent(content, client, results);
             }
+        }
+        if (OUTPUT_TOOL_WINDOW_BRIDGE != null) {
+            for (Content content : OUTPUT_TOOL_WINDOW_BRIDGE.resultContents(project, view)) {
+                addContent(content, client, results);
+            }
+        }
+    }
+
+    private record OutputToolWindowBridge(Method isEnabled, Method getInstance,
+                                          Method resultContents, Method getCurrentClient) {
+        private static final Content[] EMPTY = new Content[0];
+
+        static OutputToolWindowBridge resolve() {
+            try {
+                Class<?> cls = Class.forName("com.intellij.database.view.output.DatabaseOutputToolWindowService");
+                return new OutputToolWindowBridge(
+                        cls.getMethod("isEnabled"),
+                        cls.getMethod("getInstance", Project.class),
+                        cls.getMethod("resultContents", LogView.class),
+                        cls.getMethod("getCurrentClient"));
+            } catch (ReflectiveOperationException ignored) {
+                // Pre-2026.3 DataGrip builds without unified DatabaseOutputToolWindowService.
+                return null;
+            }
+        }
+
+        Content[] resultContents(Project project, LogView<?> view) {
+            try {
+                if (!Boolean.TRUE.equals(isEnabled.invoke(null))) {
+                    return EMPTY;
+                }
+                Object service = getInstance.invoke(null, project);
+                if (service != null && resultContents.invoke(service, view) instanceof Content[] contents) {
+                    return contents;
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // Ignore if service is unavailable.
+            }
+            return EMPTY;
+        }
+
+        DatabaseSessionClientWithFile currentClient(Project project) {
+            try {
+                if (!Boolean.TRUE.equals(isEnabled.invoke(null))) {
+                    return null;
+                }
+                Object service = getInstance.invoke(null, project);
+                if (service != null && getCurrentClient.invoke(service) instanceof DatabaseSessionClientWithFile client) {
+                    return client;
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // Ignore if service is unavailable.
+            }
+            return null;
         }
     }
 
@@ -316,14 +393,27 @@ final class ResultTabs {
         return hookup instanceof ConsoleGridDataHookUp;
     }
 
+    @SuppressWarnings("deprecation")
+    private static boolean isDisposed(Disposable disposable) {
+        // DataGrid and Content are owned by DataGrip and do not expose their own isDisposed() predicate.
+        return Disposer.isDisposed(disposable);
+    }
+
+    static boolean isContentAlive(Content content) {
+        // DataGrip 2026.3's DatabaseOutputToolWindowService detaches inactive consoles' result tabs
+        // via ContentManager.removeContent(content, false), which makes content.isValid() false
+        // while keeping the Content and its DataGrid alive until actually closed/disposed.
+        return content != null && !isDisposed(content);
+    }
+
     private static void addContent(Content content, DatabaseSessionClientWithFile client, Map<String, Result> results) {
-        if (content.isValid()) {
+        if (isContentAlive(content)) {
             addGrid(gridFromContent(content), content.getDisplayName(), client, results);
         }
     }
 
     private static void addGrid(DataGrid grid, String title, DatabaseSessionClientWithFile client, Map<String, Result> results) {
-        if (grid == null || Disposer.isDisposed(grid) || !isConsoleHookup(grid.getDataHookup())) {
+        if (grid == null || isDisposed(grid) || !isConsoleHookup(grid.getDataHookup())) {
             return;
         }
         var hookup = (ConsoleGridDataHookUp) grid.getDataHookup();
@@ -371,10 +461,6 @@ final class ResultTabs {
     }
 
     record Scope(String sourceId, String sourceName, String consoleId, String consoleName) {
-        boolean isTableGroup() {
-            return consoleId.startsWith("tables:");
-        }
-
         String displayLabel() {
             return sourceName.equals(consoleName) ? sourceName : sourceName + " / " + consoleName;
         }
@@ -402,21 +488,21 @@ final class ResultTabs {
 
     record Result(DataGrid grid, Scope scope, String title) {
         int loadedRows() {
-            if (Disposer.isDisposed(grid)) {
+            if (isDisposed(grid)) {
                 return 0;
             }
             return grid.getDataModel(DataAccessType.DATABASE_DATA).getRowCount();
         }
 
         int exportRows() {
-            if (Disposer.isDisposed(grid)) {
+            if (isDisposed(grid)) {
                 return 0;
             }
             return grid.getVisibleRowsCount();
         }
 
         String problem() {
-            if (Disposer.isDisposed(grid)) {
+            if (isDisposed(grid)) {
                 return "结果标签页已关闭";
             }
             var hookup = grid.getDataHookup();
@@ -438,51 +524,101 @@ final class ResultTabs {
             return null;
         }
 
-        Snapshot snapshot(String sheetName, boolean includeQuery) {
-            var problem = problem();
-            if (problem != null) {
-                throw new IllegalArgumentException(title + "：" + problem);
-            }
-            var model = grid.getDataModel(DataAccessType.DATABASE_DATA);
-            var indexConverter = grid.getRawIndexConverter();
-            var columnOrder = indexConverter.column2View();
-            var rowOrder = indexConverter.row2View();
-            var columns = Arrays.stream(grid.getVisibleColumns().asArray()).boxed()
-                    .filter(index -> columnOrder.applyAsInt(index) >= 0)
-                    .sorted(Comparator.comparingInt(columnOrder::applyAsInt))
-                    .map(index -> ModelIndex.forColumn(model, index))
-                    .toList();
-            var rows = Arrays.stream(grid.getVisibleRows().asArray()).boxed()
-                    .filter(index -> rowOrder.applyAsInt(index) >= 0)
-                    .sorted(Comparator.comparingInt(rowOrder::applyAsInt))
-                    .map(index -> ModelIndex.forRow(model, index))
-                    .toList();
-            var descriptors = columns.stream().map(model::getColumn).toList();
-            var headers = descriptors.stream().map(GridColumn::getName).toList();
-            var formatter = grid.getObjectFormatter();
-            var cells = new ArrayList<Object[]>(rows.size());
-            for (ModelIndex<GridRow> row : rows) {
-                var values = new Object[columns.size()];
-                for (int column = 0; column < columns.size(); column++) {
-                    try {
-                        values[column] = cellValue(model.getValueAt(row, columns.get(column)), descriptors.get(column), formatter);
-                    } catch (IllegalArgumentException exception) {
-                        throw new IllegalArgumentException(
-                                sheetName + " · 第 " + (cells.size() + 1) + " 行 · " + headers.get(column)
-                                        + "：" + exception.getMessage(), exception);
+        private record SnapshotPlan(List<ModelIndex<GridColumn>> columns, List<ModelIndex<GridRow>> rows,
+                                    List<GridColumn> descriptors, List<String> headers,
+                                    int initialModelRowCount, ObjectFormatter formatter, QueryRef queryRef) {}
+
+        Snapshot snapshotChunked(String sheetName, boolean includeQuery, int expectedRows,
+                                 Consumer<Runnable> edtRunner, Runnable checkCanceled) {
+            var planRef = new AtomicReference<SnapshotPlan>();
+            var failure = new AtomicReference<RuntimeException>();
+            edtRunner.accept(() -> {
+                try {
+                    var problem = problem();
+                    if (problem != null) {
+                        throw new IllegalArgumentException(title + "：" + problem);
                     }
+                    var model = grid.getDataModel(DataAccessType.DATABASE_DATA);
+                    var indexConverter = grid.getRawIndexConverter();
+                    var columnOrder = indexConverter.column2View();
+                    var rowOrder = indexConverter.row2View();
+                    var columns = Arrays.stream(grid.getVisibleColumns().asArray()).boxed()
+                            .filter(index -> columnOrder.applyAsInt(index) >= 0)
+                            .sorted(Comparator.comparingInt(columnOrder::applyAsInt))
+                            .map(index -> ModelIndex.forColumn(model, index))
+                            .toList();
+                    var rows = Arrays.stream(grid.getVisibleRows().asArray()).boxed()
+                            .filter(index -> rowOrder.applyAsInt(index) >= 0)
+                            .sorted(Comparator.comparingInt(rowOrder::applyAsInt))
+                            .map(index -> ModelIndex.forRow(model, index))
+                            .toList();
+                    if (rows.size() != expectedRows) {
+                        throw new IllegalArgumentException(title + " 的行数已变化，请重新打开导出窗口");
+                    }
+                    var descriptors = columns.stream().map(model::getColumn).toList();
+                    var headers = descriptors.stream().map(GridColumn::getName).toList();
+                    QueryRef queryRef = null;
+                    if (includeQuery && grid.getDataHookup() instanceof ConsoleGridDataHookUp hookup) {
+                        queryRef = new QueryRef(hookup.getQueryText(), hookup.getSubQueryIndex(), hookup.getSession(), null);
+                    }
+                    planRef.set(new SnapshotPlan(columns, rows, descriptors, headers,
+                            model.getRowCount(), grid.getObjectFormatter(), queryRef));
+                } catch (RuntimeException exception) {
+                    failure.set(exception);
                 }
-                cells.add(values);
+            });
+            if (failure.get() != null) {
+                throw failure.get();
             }
-            QueryRef queryRef = null;
-            if (includeQuery && grid.getDataHookup() instanceof ConsoleGridDataHookUp hookup) {
-                queryRef = new QueryRef(hookup.getQueryText(), hookup.getSubQueryIndex(), hookup.getSession(), null);
+
+            var plan = planRef.get();
+            var cells = new ArrayList<Object[]>(plan.rows().size());
+            for (int start = 0; start < plan.rows().size(); start += SNAPSHOT_CHUNK_ROWS) {
+                checkCanceled.run();
+                int chunkStart = start;
+                int chunkEnd = Math.min(plan.rows().size(), start + SNAPSHOT_CHUNK_ROWS);
+                edtRunner.accept(() -> {
+                    try {
+                        if (isDisposed(grid)) {
+                            throw new IllegalArgumentException(title + "：结果标签页已关闭");
+                        }
+                        var model = grid.getDataModel(DataAccessType.DATABASE_DATA);
+                        if (model.getRowCount() != plan.initialModelRowCount() || grid.getVisibleRowsCount() != expectedRows) {
+                            throw new IllegalArgumentException(title + " 的行数已变化，请重新打开导出窗口");
+                        }
+                        int colCount = plan.columns().size();
+                        for (int r = chunkStart; r < chunkEnd; r++) {
+                            ModelIndex<GridRow> row = plan.rows().get(r);
+                            var values = new Object[colCount];
+                            for (int column = 0; column < colCount; column++) {
+                                try {
+                                    values[column] = cellValue(model.getValueAt(row, plan.columns().get(column)),
+                                            plan.descriptors().get(column), plan.formatter());
+                                } catch (IllegalArgumentException exception) {
+                                    throw new IllegalArgumentException(
+                                            sheetName + " · 第 " + (r + 1) + " 行 · " + plan.headers().get(column)
+                                                    + "：" + exception.getMessage(), exception);
+                                }
+                            }
+                            cells.add(values);
+                        }
+                    } catch (RuntimeException exception) {
+                        failure.set(exception);
+                    }
+                });
+                if (failure.get() != null) {
+                    throw failure.get();
+                }
             }
-            return new Snapshot(sheetName, headers, cells, scope.displayLabel(), title, queryRef);
+            return new Snapshot(sheetName, plan.headers(), cells, scope.displayLabel(), title, plan.queryRef());
         }
     }
 
     static Object normalizeTemporal(Object value) {
+        return normalizeTemporal(value, ZoneId.systemDefault());
+    }
+
+    static Object normalizeTemporal(Object value, ZoneId zone) {
         if (value instanceof LocalDate date && !date.isBefore(WorkbookWriter.MIN_EXCEL_DATE)) {
             return new WorkbookWriter.ExcelDate(date);
         }
@@ -493,25 +629,64 @@ final class ResultTabs {
             }
             return null;
         }
-        if (value instanceof LocalDateTime dateTime && !dateTime.toLocalDate().isBefore(WorkbookWriter.MIN_EXCEL_DATE)) {
-            return new WorkbookWriter.ExcelDateTime(dateTime, dateTime.getNano() != 0);
+        if (value instanceof LocalDateTime dateTime) {
+            return toExcelDateTime(dateTime);
         }
         if (value instanceof java.sql.Timestamp timestamp) {
-            LocalDateTime dateTime = timestamp.toLocalDateTime();
-            if (!dateTime.toLocalDate().isBefore(WorkbookWriter.MIN_EXCEL_DATE)) {
-                return new WorkbookWriter.ExcelDateTime(dateTime, dateTime.getNano() != 0);
-            }
-            return null;
+            return toExcelDateTime(timestamp.toLocalDateTime());
+        }
+        if (value instanceof OffsetDateTime offsetDateTime) {
+            return toExcelDateTime(offsetDateTime.atZoneSameInstant(zone).toLocalDateTime());
+        }
+        if (value instanceof ZonedDateTime zonedDateTime) {
+            return toExcelDateTime(zonedDateTime.withZoneSameInstant(zone).toLocalDateTime());
+        }
+        if (value instanceof Instant instant) {
+            return toExcelDateTime(LocalDateTime.ofInstant(instant, zone));
         }
         return null;
     }
 
-    private static Object cellValue(Object value, GridColumn column, ObjectFormatter formatter) {
+    private static Object toExcelDateTime(LocalDateTime dateTime) {
+        if (dateTime.toLocalDate().isBefore(WorkbookWriter.MIN_EXCEL_DATE)) {
+            return null;
+        }
+        return new WorkbookWriter.ExcelDateTime(dateTime, dateTime.getNano() != 0);
+    }
+
+    static boolean isTruncatedLob(Object value) {
+        if (value == null || value instanceof String || value instanceof Number || value instanceof Boolean) {
+            return false;
+        }
+        Optional<Method> method = LOB_TRUNCATED_CACHE.computeIfAbsent(value.getClass(), ResultTabs::findLobTruncatedMethod);
+        if (method.isEmpty()) {
+            return false;
+        }
+        try {
+            return Boolean.TRUE.equals(method.get().invoke(value));
+        } catch (ReflectiveOperationException ignored) {
+            return false;
+        }
+    }
+
+    private static Optional<Method> findLobTruncatedMethod(Class<?> type) {
+        for (Class<?> current = type; current != null; current = current.getSuperclass()) {
+            if (LOB_INFO_CLASS_NAME.equals(current.getName())) {
+                try {
+                    return Optional.of(current.getMethod("isTruncated"));
+                } catch (NoSuchMethodException ignored) {
+                    return Optional.empty();
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    static Object cellValue(Object value, GridColumn column, ObjectFormatter formatter) {
         if (value == null || value == ReservedCellValue.UNSET || value == ReservedCellValue.NULL) {
             return null;
         }
-        if ((value instanceof LobInfo<?> lob && lob.isTruncated())
-                || value instanceof java.sql.Blob || value instanceof java.sql.Clob) {
+        if (value instanceof java.sql.Blob || value instanceof java.sql.Clob || isTruncatedLob(value)) {
             throw new IllegalArgumentException("大字段尚未完整加载");
         }
         if (value instanceof Boolean || value instanceof Byte || value instanceof Short || value instanceof Integer) {
@@ -522,6 +697,12 @@ final class ResultTabs {
                 return numeric;
             }
             return new WorkbookWriter.OverflowNumber(Long.toString(numeric));
+        }
+        if (value instanceof Float f) {
+            if (WorkbookWriter.canUseExcelNumber(f)) {
+                return new WorkbookWriter.ExcelNumber(Double.parseDouble(Float.toString(f)));
+            }
+            return formatter.objectToString(value, column, XLSX_FORMAT);
         }
         if (value instanceof Number number) {
             if (WorkbookWriter.canUseExcelNumber(number)) {

@@ -40,7 +40,7 @@ final class ResultQuery {
             return null;
         }
         try {
-            return ReadAction.compute(() -> select(sql, index, session.getProject(), language, evaluation));
+            return ReadAction.computeBlocking(() -> select(sql, index, session.getProject(), language, evaluation));
         } catch (IndexNotReadyException exception) {
             return null;
         }

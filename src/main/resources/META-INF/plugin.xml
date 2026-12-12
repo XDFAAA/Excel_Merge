@@ -1,7 +1,7 @@
 <idea-plugin>
     <id>io.github.xdfaaa.excelmerge</id>
     <name>Excel Merge</name>
-    <version>1.4.1</version>
+    <version>1.4.2</version>
     <vendor url="https://github.com/XDFAAA/Excel_Merge">XDFAAA</vendor>
     <description><![CDATA[
         <p>Export multiple open DataGrip query results into a single, ready-to-share <code>.xlsx</code> Excel workbook with one click.</p>
@@ -16,6 +16,13 @@
         <p><b>Entry Points:</b> <i>Tools &rarr; 导出查询结果到 Excel</i>, query result toolbar button, or result grid context menu.</p>
     ]]></description>
     <change-notes><![CDATA[
+        <h3>1.4.2</h3>
+        <ul>
+            <li>Fixed DataGrip 2026.3 unified Output tool window hiding inactive console/script result tabs (detached <code>Content</code> objects return <code>isValid() == false</code> while still alive and undisposed).</li>
+            <li>Fixed silent drop of search-hidden selected rows on export, unified <code>Show All</code>/<code>Hide All</code> behavior under filtering, and widened the result search box.</li>
+            <li>Fixed IEEE-754 <code>Double</code>/<code>Float</code> columns (e.g. <code>1.0/3.0</code>, <code>0.1f</code>) being forced to text or widening with float noise, and added native Excel date support for <code>OffsetDateTime</code>, <code>ZonedDateTime</code>, and <code>Instant</code>.</li>
+            <li>Switched multi-sheet export to sheet-by-sheet streaming with chunked EDT reads to avoid UI freezes and peak memory bloat, removed internal <code>LobInfo</code> import, and cleaned up deprecated APIs.</li>
+        </ul>
         <h3>1.4.1</h3>
         <ul>
             <li>Fixed DataGrip 2026.3+ multi-console/script result discovery by extracting <code>DataGrid</code> from public <code>GridMainPanel</code>/<code>DataGridContainer</code> component trees instead of relying on internal module reflection.</li>

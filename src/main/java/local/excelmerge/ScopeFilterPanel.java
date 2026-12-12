@@ -36,6 +36,7 @@ import java.util.function.Consumer;
 final class ScopeFilterPanel extends JPanel {
     private final List<ResultTabs.Scope> allScopes;
     private final Map<String, Integer> sourceCounts;
+    private final Map<String, Integer> visibleSourceCounts = new HashMap<>();
     private final Map<ResultTabs.Scope, Integer> scopeCounts;
     private final @Nullable ResultTabs.Scope focusScope;
     private final Consumer<Set<ResultTabs.Scope>> filterChanged;
@@ -101,11 +102,15 @@ final class ScopeFilterPanel extends JPanel {
         header.add(searchField, BorderLayout.SOUTH);
 
         var showAll = new JButton("全显示");
-        showAll.addActionListener(event -> tree.setNodeState(root, true));
+        showAll.addActionListener(event -> {
+            checkedScopes.addAll(allScopes);
+            rebuildTree(searchField.getText(), false);
+            scheduleNotify();
+        });
         var hideAll = new JButton("全部隐藏");
         hideAll.addActionListener(event -> {
             checkedScopes.clear();
-            tree.setNodeState(root, false);
+            rebuildTree(searchField.getText(), false);
             scheduleNotify();
         });
         var actions = new JPanel(new FlowLayout(FlowLayout.LEADING, JBUI.scale(4), 0));
@@ -188,9 +193,11 @@ final class ScopeFilterPanel extends JPanel {
         rebuilding = true;
         try {
             root.removeAllChildren();
+            visibleSourceCounts.clear();
             var filtered = filterScopes(allScopes, filterText);
             var sources = new LinkedHashMap<String, CheckedTreeNode>();
             for (var scope : filtered) {
+                visibleSourceCounts.merge(scope.sourceId(), scopeCounts.getOrDefault(scope, 0), Integer::sum);
                 var source = sources.computeIfAbsent(scope.sourceId(), id -> {
                     var node = new CheckedTreeNode(new SourceNode(scope.sourceId(), scope.sourceName()));
                     node.setChecked(false);
@@ -284,10 +291,7 @@ final class ScopeFilterPanel extends JPanel {
             if (value instanceof CheckedTreeNode node) {
                 Object item = node.getUserObject();
                 if (item instanceof ResultTabs.Scope scope) {
-                    var attrs = scope.isTableGroup()
-                            ? SimpleTextAttributes.REGULAR_ITALIC_ATTRIBUTES
-                            : SimpleTextAttributes.REGULAR_ATTRIBUTES;
-                    getTextRenderer().append(scope.consoleName(), attrs);
+                    getTextRenderer().append(scope.consoleName(), SimpleTextAttributes.REGULAR_ATTRIBUTES);
                     int count = scopeCounts.getOrDefault(scope, 0);
                     getTextRenderer().append(" (" + count + ")", SimpleTextAttributes.GRAYED_ATTRIBUTES);
                     if (scope.equals(focusScope)) {
@@ -295,8 +299,10 @@ final class ScopeFilterPanel extends JPanel {
                     }
                 } else if (item instanceof SourceNode source) {
                     getTextRenderer().append(source.sourceName(), SimpleTextAttributes.REGULAR_BOLD_ATTRIBUTES);
-                    int count = sourceCounts.getOrDefault(source.sourceId(), 0);
-                    getTextRenderer().append(" (" + count + ")", SimpleTextAttributes.GRAYED_ATTRIBUTES);
+                    int total = sourceCounts.getOrDefault(source.sourceId(), 0);
+                    int visible = visibleSourceCounts.getOrDefault(source.sourceId(), total);
+                    String badge = visible != total ? " (" + visible + "/" + total + ")" : " (" + total + ")";
+                    getTextRenderer().append(badge, SimpleTextAttributes.GRAYED_ATTRIBUTES);
                 }
             }
         }

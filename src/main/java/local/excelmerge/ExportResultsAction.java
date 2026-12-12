@@ -2,6 +2,7 @@ package local.excelmerge;
 
 import com.intellij.database.DatabaseDataKeys;
 import com.intellij.database.console.JdbcConsole;
+import com.intellij.database.console.JdbcConsoleProvider;
 import com.intellij.database.datagrid.GridUtil;
 import com.intellij.ide.actions.RevealFileAction;
 import com.intellij.notification.NotificationAction;
@@ -9,14 +10,17 @@ import com.intellij.notification.NotificationGroupManager;
 import com.intellij.notification.NotificationType;
 import com.intellij.openapi.actionSystem.ActionUpdateThread;
 import com.intellij.openapi.actionSystem.AnActionEvent;
+import com.intellij.openapi.actionSystem.CommonDataKeys;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.diagnostic.Logger;
+import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.Task;
 import com.intellij.openapi.project.DumbAwareAction;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.Messages;
+import com.intellij.openapi.vfs.VirtualFile;
 import org.jetbrains.annotations.NotNull;
 
 import java.awt.Desktop;
@@ -27,10 +31,8 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileSystemException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 
 public final class ExportResultsAction extends DumbAwareAction {
     private static final Logger LOG = Logger.getInstance(ExportResultsAction.class);
@@ -56,7 +58,7 @@ public final class ExportResultsAction extends DumbAwareAction {
         if (focused == null) {
             focused = GridUtil.getDataGrid(event.getDataContext());
         }
-        ResultTabs.Scope activeScope = focused == null ? ResultTabs.scopeForConsole(JdbcConsole.findConsole(event)) : null;
+        ResultTabs.Scope activeScope = focused == null ? resolveActiveScope(project, event) : null;
         var results = ResultTabs.find(project, focused);
         if (results.isEmpty()) {
             Messages.showInfoMessage(project, "当前项目没有已打开的查询结果。请先在 DataGrip 的数据源对话或 SQL 脚本中执行查询。", "导出查询结果");
@@ -80,68 +82,46 @@ public final class ExportResultsAction extends DumbAwareAction {
         var path = dialog.destination();
         boolean replace = dialog.replaceExisting();
         int sheetCount = selections.size();
+        long estimatedTotalRows = selections.stream().mapToLong(s -> Math.max(1L, s.expectedRows())).sum();
         var exportedRows = new AtomicLong();
         new Task.Backgroundable(project, "正在生成 Excel", true) {
             @Override
             public void run(@NotNull ProgressIndicator indicator) {
                 indicator.setIndeterminate(false);
-                double snapshotBudget = 0.25;
-                double sqlBudget = includeQuery ? 0.10 : 0.0;
-                var snapshots = new ArrayList<ResultTabs.Snapshot>(selections.size());
-                long totalRows = 0;
                 var app = ApplicationManager.getApplication();
-                for (int i = 0; i < selections.size(); i++) {
-                    indicator.checkCanceled();
-                    var selection = selections.get(i);
-                    indicator.setFraction(snapshotBudget * i / Math.max(1, selections.size()));
-                    indicator.setText("正在读取查询结果 (" + (i + 1) + "/" + selections.size() + ")：" + selection.result().title());
-                    var holder = new AtomicReference<ResultTabs.Snapshot>();
-                    var failure = new AtomicReference<RuntimeException>();
-                    app.invokeAndWait(() -> {
-                        try {
-                            var snapshot = selection.result().snapshot(selection.name(), includeQuery);
-                            if (snapshot.rows().size() != selection.expectedRows()) {
-                                throw new IllegalArgumentException(selection.result().title() + " 的行数已变化，请重新打开导出窗口");
-                            }
-                            holder.set(snapshot);
-                        } catch (RuntimeException exception) {
-                            failure.set(exception);
-                        }
-                    }, ModalityState.any());
-                    if (failure.get() != null) {
-                        throw failure.get();
-                    }
-                    var snapshot = holder.get();
-                    snapshots.add(snapshot);
-                    totalRows += snapshot.rows().size();
-                }
-                exportedRows.set(totalRows);
-
-                var sheets = new ArrayList<WorkbookWriter.Sheet>(snapshots.size());
-                for (int i = 0; i < snapshots.size(); i++) {
-                    indicator.checkCanceled();
-                    if (includeQuery) {
-                        indicator.setFraction(snapshotBudget + sqlBudget * i / Math.max(1, snapshots.size()));
-                        indicator.setText("正在解析 SQL (" + (i + 1) + "/" + snapshots.size() + ")...");
-                    }
-                    sheets.add(snapshots.get(i).toWorkbookSheet(includeQuery));
-                }
-                double writeOffset = snapshotBudget + sqlBudget;
                 try {
-                    WorkbookWriter.write(path, sheets, includeQuery, replace, new WorkbookWriter.Progress() {
-                        @Override
-                        public void checkCanceled() {
-                            indicator.checkCanceled();
-                        }
+                    WorkbookWriter.writeStreaming(path, sheetCount, estimatedTotalRows, includeQuery, replace,
+                            index -> {
+                                indicator.checkCanceled();
+                                var selection = selections.get(index);
+                                indicator.setText("正在读取查询结果 (" + (index + 1) + "/" + sheetCount + ")：" + selection.result().title());
+                                var snapshot = selection.result().snapshotChunked(
+                                        selection.name(),
+                                        includeQuery,
+                                        selection.expectedRows(),
+                                        task -> app.invokeAndWait(task, ModalityState.any()),
+                                        indicator::checkCanceled);
+                                exportedRows.addAndGet(snapshot.rows().size());
+                                if (includeQuery) {
+                                    indicator.checkCanceled();
+                                    indicator.setText("正在解析 SQL (" + (index + 1) + "/" + sheetCount + ")...");
+                                }
+                                return snapshot.toWorkbookSheet(includeQuery);
+                            },
+                            new WorkbookWriter.Progress() {
+                                @Override
+                                public void checkCanceled() {
+                                    indicator.checkCanceled();
+                                }
 
-                        @Override
-                        public void update(double fraction, String message) {
-                            indicator.setFraction(Math.min(1.0, writeOffset + (1.0 - writeOffset) * fraction));
-                            if (message != null) {
-                                indicator.setText(message);
-                            }
-                        }
-                    });
+                                @Override
+                                public void update(double fraction, String message) {
+                                    indicator.setFraction(Math.min(1.0, Math.max(0.0, fraction)));
+                                    if (message != null) {
+                                        indicator.setText(message);
+                                    }
+                                }
+                            });
                 } catch (IOException exception) {
                     throw new UncheckedIOException(exception);
                 }
@@ -164,6 +144,27 @@ public final class ExportResultsAction extends DumbAwareAction {
                 Messages.showErrorDialog(project, describeError(cause, path), title);
             }
         }.queue();
+    }
+
+    private static ResultTabs.Scope resolveActiveScope(Project project, AnActionEvent event) {
+        ResultTabs.Scope fromConsole = ResultTabs.scopeForConsole(JdbcConsole.findConsole(event));
+        if (fromConsole != null) {
+            return fromConsole;
+        }
+        VirtualFile eventFile = event.getData(CommonDataKeys.VIRTUAL_FILE);
+        if (eventFile != null) {
+            ResultTabs.Scope fromFile = ResultTabs.scopeForConsole(JdbcConsoleProvider.getValidConsole(project, eventFile));
+            if (fromFile != null) {
+                return fromFile;
+            }
+        }
+        for (VirtualFile selectedFile : FileEditorManager.getInstance(project).getSelectedFiles()) {
+            ResultTabs.Scope fromSelected = ResultTabs.scopeForConsole(JdbcConsoleProvider.getValidConsole(project, selectedFile));
+            if (fromSelected != null) {
+                return fromSelected;
+            }
+        }
+        return ResultTabs.currentOutputScope(project);
     }
 
     private static void notifyExportSuccess(Project project, Path path, int sheetCount, long rowCount) {

@@ -117,7 +117,7 @@ try {
             [IO.File]::WriteAllLines($testRunArgFile, [string[]]@(
                 '-cp', ('"' + $runClassPath + '"')
                 'local.excelmerge.TestRunner'
-            ), [Text.Encoding]::Default)
+            ), [Text.UTF8Encoding]::new($false))
             Push-Location -LiteralPath $projectRoot
             try {
                 & $java "@$testRunArgFile"

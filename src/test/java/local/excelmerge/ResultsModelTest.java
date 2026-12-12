@@ -2,6 +2,8 @@ package local.excelmerge;
 
 import com.intellij.database.datagrid.DataGrid;
 import com.intellij.database.editor.DataGridContainer;
+import com.intellij.openapi.util.Disposer;
+import com.intellij.ui.content.Content;
 
 import javax.swing.JLabel;
 import javax.swing.JPanel;
@@ -21,7 +23,7 @@ import static local.excelmerge.TestRunner.test;
 final class ResultsModelTest {
     static void runAll() {
         var scopeA = new ResultTabs.Scope("ds1", "ProdDB", "c1", "console_1");
-        var scopeB = new ResultTabs.Scope("ds2", "Analytics", "tables:ds2", "表 / 视图");
+        var scopeB = new ResultTabs.Scope("ds2", "Analytics", "c2", "console_2");
 
         test("ResultsModel starts hidden when initialized with empty scopes and auto-selects eligible rows when checked", () -> {
             var e1 = new ExportDialog.RowEntry(null, scopeA, "orders", null, 10, false);
@@ -68,7 +70,7 @@ final class ResultsModelTest {
             assertEquals("2", model.getValueAt(1, 4), "renumbered 2");
         });
 
-        test("ResultsModel tracks hidden selected count when filtered by keyword search", () -> {
+        test("ResultsModel preserves hidden selected rows on export and numbering when filtered by keyword search", () -> {
             var e1 = new ExportDialog.RowEntry(null, scopeA, "orders", null, 5, true);
             var e2 = new ExportDialog.RowEntry(null, scopeB, "users", null, 12, true);
             var model = new ExportDialog.ResultsModel(List.of(e1, e2), false, false);
@@ -77,6 +79,18 @@ final class ResultsModelTest {
             assertEquals(1, model.getRowCount(), "keyword matches users");
             assertEquals(1, model.selectedCount(), "1 visible selected");
             assertEquals(1, model.hiddenSelectedCount(), "orders hidden by search");
+            assertEquals(2, model.totalSelectedCount(), "2 total selected including hidden");
+            assertTrue(model.hasSelection(), "hasSelection includes hidden selected rows");
+            assertEquals("2", model.getValueAt(0, 4), "visible row keeps true global sheet number 2");
+            var exported = model.selectedResults();
+            assertEquals(2, exported.size(), "selectedResults exports both hidden and visible checked rows");
+            assertEquals("1", exported.get(0).name(), "first exported sheet name");
+            assertEquals("2", exported.get(1).name(), "second exported sheet name");
+
+            model.setSearchQuery("no_match_keyword");
+            assertEquals(0, model.getRowCount(), "0 visible rows");
+            assertTrue(model.hasSelection(), "export remains enabled when hidden rows are selected");
+            assertEquals(2, model.selectedResults().size(), "all checked rows still exported");
         });
 
         test("ResultsModel editing sheet name auto-checks row and shows conflict/sanitization preview", () -> {
@@ -122,15 +136,14 @@ final class ResultsModelTest {
                     "NoSuchFileException hint");
         });
 
-        test("ScopeFilterPanel.sortDistinctScopes sorts sources and consoles naturally with tables last", () -> {
+        test("ScopeFilterPanel.sortDistinctScopes sorts sources and consoles naturally", () -> {
             var s10 = new ResultTabs.Scope("ds1", "db_10", "c1", "console_1");
             var s2c10 = new ResultTabs.Scope("ds2", "db_2", "c10", "console_10");
             var s2c2 = new ResultTabs.Scope("ds2", "db_2", "c2", "console_2");
-            var s2tbl = new ResultTabs.Scope("ds2", "db_2", "tables:ds2", "表 / 视图");
             var s2c1 = new ResultTabs.Scope("ds2", "db_2", "c1", "console_1");
 
-            var sorted = ScopeFilterPanel.sortDistinctScopes(List.of(s10, s2tbl, s2c10, s2c2, s2c1, s2c2));
-            assertEquals(List.of(s2c1, s2c2, s2c10, s2tbl, s10), sorted, "natural order with table group last");
+            var sorted = ScopeFilterPanel.sortDistinctScopes(List.of(s10, s2c10, s2c2, s2c1, s2c2));
+            assertEquals(List.of(s2c1, s2c2, s2c10, s10), sorted, "natural order across sources and consoles");
 
             var filtered = ScopeFilterPanel.filterScopes(sorted, "console_10");
             assertEquals(List.of(s2c10), filtered, "filter by console name");
@@ -185,12 +198,21 @@ final class ResultsModelTest {
             assertEquals("月度核对_2026_20261210_113000.xlsx",
                     ExportDialog.suggestFileName(Set.of(sqlScope), "20261210_113000"),
                     "strips .sql and sanitizes illegal chars");
-            assertEquals("Analytics_20261210_113000.xlsx",
+            assertEquals("console_2_20261210_113000.xlsx",
                     ExportDialog.suggestFileName(Set.of(scopeB), "20261210_113000"),
-                    "table group uses source name");
+                    "single console scope uses console name");
             assertEquals("查询结果_20261210_113000.xlsx",
                     ExportDialog.suggestFileName(Set.of(scopeA, scopeB), "20261210_113000"),
                     "multiple scopes fall back to default prefix");
+        });
+
+        test("ExportDialog.isReservedWindowsFileName rejects Windows device names", () -> {
+            assertTrue(ExportDialog.isReservedWindowsFileName("CON"), "CON");
+            assertTrue(ExportDialog.isReservedWindowsFileName("nul.xlsx"), "nul.xlsx");
+            assertTrue(ExportDialog.isReservedWindowsFileName("COM1.xlsx"), "COM1.xlsx");
+            assertTrue(ExportDialog.isReservedWindowsFileName("lpt9"), "lpt9");
+            assertFalse(ExportDialog.isReservedWindowsFileName("console_1.xlsx"), "console_1.xlsx allowed");
+            assertFalse(ExportDialog.isReservedWindowsFileName("report.xlsx"), "report.xlsx allowed");
         });
 
         test("ResultTabs.gridFromComponents locates wrapped DataGrid from preferred child or root container", () -> {
@@ -229,6 +251,31 @@ final class ResultsModelTest {
         test("ResultTabs.isConsoleHookup excludes null and non-console table/view hookups", () -> {
             assertFalse(ResultTabs.isConsoleHookup(null), "null hookup excluded");
             assertFalse(ResultTabs.isConsoleHookup("table-hookup"), "non-console hookup excluded");
+        });
+
+        test("ResultTabs.isContentAlive keeps detached but undisposed Content from DataGrip 2026.3 Output tool window", () -> {
+            Content detached = (Content) Proxy.newProxyInstance(
+                    Content.class.getClassLoader(),
+                    new Class<?>[]{Content.class},
+                    (proxy, method, args) -> {
+                        if ("isValid".equals(method.getName())) {
+                            return false;
+                        }
+                        if ("hashCode".equals(method.getName())) {
+                            return System.identityHashCode(proxy);
+                        }
+                        if ("equals".equals(method.getName())) {
+                            return proxy == args[0];
+                        }
+                        if ("toString".equals(method.getName())) {
+                            return "DetachedContentStub";
+                        }
+                        return null;
+                    });
+            assertFalse(ResultTabs.isContentAlive(null), "null content is not alive");
+            assertTrue(ResultTabs.isContentAlive(detached), "detached undisposed content stays alive");
+            Disposer.dispose(detached);
+            assertFalse(ResultTabs.isContentAlive(detached), "disposed content is excluded");
         });
     }
 }

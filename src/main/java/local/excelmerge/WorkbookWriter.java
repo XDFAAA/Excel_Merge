@@ -67,32 +67,43 @@ final class WorkbookWriter {
         default void update(double fraction, String message) {}
     }
 
+    @FunctionalInterface
+    interface SheetSupplier {
+        Sheet get(int index) throws IOException;
+    }
+
     private record QueryEntry(String sheetName, String sourceLabel, String resultTitle, int rowCount, String query) {}
 
     static void write(Path destination, List<Sheet> sheets, boolean includeQuery, boolean replace,
                       Progress progress) throws IOException {
-        Path temporary = Files.createTempFile(destination.getParent(), ".excel-merge-", ".part");
         long totalRows = 0;
         for (Sheet sheet : sheets) {
             totalRows += Math.max(1, sheet.rows().size());
         }
+        writeStreaming(destination, sheets.size(), totalRows, includeQuery, replace, sheets::get, progress);
+    }
+
+    static void writeStreaming(Path destination, int sheetCount, long estimatedTotalRows, boolean includeQuery,
+                               boolean replace, SheetSupplier supplier, Progress progress) throws IOException {
+        Path temporary = Files.createTempFile(destination.getParent(), ".excel-merge-", ".part");
+        long totalRows = Math.max(1L, estimatedTotalRows);
         long processedRows = 0;
         try {
-            SXSSFWorkbook workbook = new SXSSFWorkbook(100);
-            try {
+            try (var workbook = new SXSSFWorkbook(100)) {
                 workbook.setCompressTempFiles(true);
                 var styles = new Styles(workbook);
                 var usedNames = new HashSet<String>();
-                var queries = new ArrayList<QueryEntry>();
+                var queries = new ArrayList<QueryEntry>(sheetCount);
                 if (includeQuery) {
                     usedNames.add(SheetNameRules.QUERY_SHEET.toLowerCase(Locale.ROOT));
                 }
-                for (int index = 0; index < sheets.size(); index++) {
-                    Sheet data = sheets.get(index);
+                for (int index = 0; index < sheetCount; index++) {
+                    progress.checkCanceled();
+                    Sheet data = supplier.get(index);
                     progress.checkCanceled();
                     String name = SheetNameRules.resolveUnique(data.name(), usedNames);
-                    String statusPrefix = "正在写入工作表 (" + (index + 1) + "/" + sheets.size() + ")：" + name;
-                    progress.update(totalRows == 0 ? 0.0 : (double) processedRows / totalRows, statusPrefix);
+                    String statusPrefix = "正在写入工作表 (" + (index + 1) + "/" + sheetCount + ")：" + name;
+                    progress.update(Math.min(0.94, (double) processedRows / totalRows * 0.94), statusPrefix);
                     processedRows = appendDataSheet(workbook, styles, name, data, progress, processedRows, totalRows, statusPrefix);
                     if (includeQuery) {
                         queries.add(new QueryEntry(name, data.sourceLabel(), data.resultTitle(), data.rows().size(), data.query()));
@@ -107,12 +118,6 @@ final class WorkbookWriter {
                 progress.update(0.98, "正在保存工作簿文件...");
                 try (var output = Files.newOutputStream(temporary)) {
                     workbook.write(output);
-                }
-            } finally {
-                try {
-                    workbook.close();
-                } finally {
-                    workbook.dispose();
                 }
             }
             progress.checkCanceled();
@@ -429,13 +434,14 @@ final class WorkbookWriter {
                 cell.setCellStyle(zebra ? styles.zebraStyle : styles.dataStyle);
                 return text.length();
             }
-            cell.setCellValue(number.doubleValue());
+            double numericValue = number instanceof Float f ? Double.parseDouble(Float.toString(f)) : number.doubleValue();
+            cell.setCellValue(numericValue);
             boolean largeInt = isLargeInteger(number);
             cell.setCellStyle(largeInt
                     ? (zebra ? styles.intNoSciZebraStyle : styles.intNoSciStyle)
                     : (zebra ? styles.zebraStyle : styles.dataStyle));
             String display = number instanceof BigDecimal decimal ? decimal.stripTrailingZeros().toPlainString()
-                    : (number instanceof Double || number instanceof Float ? formatDoublePlain(number.doubleValue()) : number.toString());
+                    : (number instanceof Double || number instanceof Float ? formatDoublePlain(numericValue) : number.toString());
             return display.length();
         }
         String text = value.toString();
@@ -479,6 +485,12 @@ final class WorkbookWriter {
         }
         if (number instanceof Long value) {
             return value != Long.MIN_VALUE && Math.abs(value) < 1_000_000_000_000_000L;
+        }
+        if (number instanceof Float f) {
+            return Float.isFinite(f) && (f == 0f || Math.abs(f) >= Double.MIN_NORMAL);
+        }
+        if (number instanceof Double d) {
+            return Double.isFinite(d) && (d == 0d || Math.abs(d) >= Double.MIN_NORMAL);
         }
         double numeric = number.doubleValue();
         if (!Double.isFinite(numeric)) {

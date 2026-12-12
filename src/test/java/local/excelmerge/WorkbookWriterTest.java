@@ -1,18 +1,27 @@
 package local.excelmerge;
 
+import com.intellij.database.extractors.ObjectFormatter;
+import com.intellij.database.run.ReservedCellValue;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.DateUtil;
 import org.apache.poi.ss.usermodel.FillPatternType;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Blob;
 import java.sql.Date;
 import java.sql.Timestamp;
+import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -36,6 +45,10 @@ final class WorkbookWriterTest {
             assertFalse(WorkbookWriter.canUseExcelNumber(Double.NaN), "NaN");
             assertFalse(WorkbookWriter.canUseExcelNumber(Double.POSITIVE_INFINITY), "Infinity");
             assertFalse(WorkbookWriter.canUseExcelNumber(Double.MIN_VALUE), "subnormal double");
+            assertTrue(WorkbookWriter.canUseExcelNumber(1.0 / 3.0), "repeating double stays numeric");
+            assertTrue(WorkbookWriter.canUseExcelNumber(0.1 + 0.2), "IEEE double sum stays numeric");
+            assertTrue(WorkbookWriter.canUseExcelNumber(0.1f), "normal float stays numeric");
+            assertTrue(WorkbookWriter.canUseExcelNumber(0.0d), "zero double");
             assertTrue(WorkbookWriter.canUseExcelNumber(new BigDecimal("12345.67890")), "10-digit decimal");
             assertFalse(WorkbookWriter.canUseExcelNumber(new BigDecimal("1234567890123456")), "16-digit decimal");
             assertTrue(WorkbookWriter.canUseExcelNumber(new BigDecimal("0.00000000000000000000")), "zero decimal");
@@ -46,17 +59,65 @@ final class WorkbookWriterTest {
             assertEquals(List.of("id", "Column_2", "ID (2)", "name", "id (2) (2)", "id (3)"), headers, "normalized headers");
         });
 
-        test("ResultTabs.normalizeTemporal converts >=1900 dates/timestamps and rejects pre-1900", () -> {
-            var d = ResultTabs.normalizeTemporal(Date.valueOf(LocalDate.of(2026, 11, 27)));
+        test("ResultTabs.normalizeTemporal converts >=1900 dates/timestamps/tz types and rejects pre-1900", () -> {
+            ZoneId shanghai = ZoneId.of("Asia/Shanghai");
+            var d = ResultTabs.normalizeTemporal(Date.valueOf(LocalDate.of(2026, 11, 27)), shanghai);
             assertTrue(d instanceof WorkbookWriter.ExcelDate ed && ed.value().equals(LocalDate.of(2026, 11, 27)), "sql.Date");
 
-            var ts = ResultTabs.normalizeTemporal(Timestamp.valueOf(LocalDateTime.of(2026, 11, 27, 18, 30, 5)));
+            var ts = ResultTabs.normalizeTemporal(Timestamp.valueOf(LocalDateTime.of(2026, 11, 27, 18, 30, 5)), shanghai);
             assertTrue(ts instanceof WorkbookWriter.ExcelDateTime dt && !dt.hasMillis(), "sql.Timestamp no millis");
 
-            var tsMillis = ResultTabs.normalizeTemporal(LocalDateTime.of(2026, 11, 27, 18, 30, 5, 123_000_000));
+            var tsMillis = ResultTabs.normalizeTemporal(LocalDateTime.of(2026, 11, 27, 18, 30, 5, 123_000_000), shanghai);
             assertTrue(tsMillis instanceof WorkbookWriter.ExcelDateTime dt && dt.hasMillis(), "LocalDateTime with millis");
 
-            assertEquals(null, ResultTabs.normalizeTemporal(LocalDate.of(1899, 12, 31)), "pre-1900 falls back to text");
+            var odt = ResultTabs.normalizeTemporal(OffsetDateTime.of(2026, 12, 12, 7, 30, 0, 0, ZoneOffset.UTC), shanghai);
+            assertTrue(odt instanceof WorkbookWriter.ExcelDateTime dt
+                    && dt.value().equals(LocalDateTime.of(2026, 12, 12, 15, 30, 0)) && !dt.hasMillis(), "OffsetDateTime converted to target zone");
+
+            var zdt = ResultTabs.normalizeTemporal(ZonedDateTime.of(2026, 12, 12, 7, 30, 0, 500_000_000, ZoneOffset.UTC), shanghai);
+            assertTrue(zdt instanceof WorkbookWriter.ExcelDateTime dt
+                    && dt.value().equals(LocalDateTime.of(2026, 12, 12, 15, 30, 0, 500_000_000)) && dt.hasMillis(), "ZonedDateTime with millis");
+
+            var instant = ResultTabs.normalizeTemporal(Instant.parse("2026-12-12T07:30:00Z"), shanghai);
+            assertTrue(instant instanceof WorkbookWriter.ExcelDateTime dt
+                    && dt.value().equals(LocalDateTime.of(2026, 12, 12, 15, 30, 0)), "Instant converted to target zone");
+
+            assertEquals(null, ResultTabs.normalizeTemporal(LocalDate.of(1899, 12, 31), shanghai), "pre-1900 LocalDate falls back to text");
+            assertEquals(null, ResultTabs.normalizeTemporal(Instant.parse("1899-12-31T00:00:00Z"), ZoneOffset.UTC), "pre-1900 Instant falls back to text");
+        });
+
+        test("ResultTabs.cellValue handles Float/Double precision, BigDecimal overflow, reserved nulls, and LOBs", () -> {
+            ObjectFormatter stubFormatter = (ObjectFormatter) Proxy.newProxyInstance(
+                    ObjectFormatter.class.getClassLoader(),
+                    new Class<?>[]{ObjectFormatter.class},
+                    (proxy, method, args) -> args != null && args.length > 0 ? String.valueOf(args[0]) : "");
+
+            assertEquals(null, ResultTabs.cellValue(ReservedCellValue.NULL, null, stubFormatter), "ReservedCellValue.NULL");
+            assertEquals(null, ResultTabs.cellValue(ReservedCellValue.UNSET, null, stubFormatter), "ReservedCellValue.UNSET");
+
+            Object f = ResultTabs.cellValue(0.1f, null, stubFormatter);
+            assertTrue(f instanceof WorkbookWriter.ExcelNumber en && Double.compare(en.value(), 0.1d) == 0,
+                    "Float 0.1f preserves exact 0.1 without binary widening noise: " + f);
+
+            Object repeating = ResultTabs.cellValue(1.0 / 3.0, null, stubFormatter);
+            assertTrue(repeating instanceof WorkbookWriter.ExcelNumber en && Double.compare(en.value(), 1.0 / 3.0) == 0,
+                    "Double 1/3 stays ExcelNumber: " + repeating);
+
+            Object bigLong = ResultTabs.cellValue(1_000_000_000_000_000L, null, stubFormatter);
+            assertTrue(bigLong instanceof WorkbookWriter.OverflowNumber ov && ov.text().equals("1000000000000000"),
+                    "16-digit Long becomes OverflowNumber");
+
+            Object bigDec = ResultTabs.cellValue(new BigDecimal("1234567890123456"), null, stubFormatter);
+            assertTrue(bigDec instanceof WorkbookWriter.OverflowNumber ov && ov.text().equals("1234567890123456"),
+                    "16-digit BigDecimal becomes OverflowNumber");
+
+            Blob stubBlob = (Blob) Proxy.newProxyInstance(
+                    Blob.class.getClassLoader(),
+                    new Class<?>[]{Blob.class},
+                    (proxy, method, args) -> null);
+            assertThrows(IllegalArgumentException.class,
+                    () -> ResultTabs.cellValue(stubBlob, null, stubFormatter),
+                    "Blob throws unloaded LOB error");
         });
 
         test("WorkbookWriter.estimateVisualWidth handles ASCII, CJK, and newlines", () -> {
@@ -203,6 +264,31 @@ final class WorkbookWriterTest {
                 assertThrows(FileAlreadyExistsException.class,
                         () -> WorkbookWriter.write(output, List.of(sheet1), false, false, () -> {}),
                         "non-replace should fail on existing file");
+            } finally {
+                Files.deleteIfExists(output);
+                Files.deleteIfExists(tempDir);
+            }
+        });
+
+        test("WorkbookWriter keeps Double repeating decimals and Float columns numeric", () -> {
+            Path tempDir = Files.createTempDirectory("excel-merge-float-test-");
+            Path output = tempDir.resolve("floats.xlsx");
+            try {
+                List<Object[]> rows = List.of(
+                        new Object[]{1.0 / 3.0, 0.1f},
+                        new Object[]{0.1 + 0.2, 12.5f},
+                        new Object[]{42.5d, 0.0f}
+                );
+                var sheet = new WorkbookWriter.Sheet("Metrics", List.of("ratio", "rate"), rows, null);
+                WorkbookWriter.write(output, List.of(sheet), false, true, () -> {});
+                try (var in = Files.newInputStream(output); var wb = new XSSFWorkbook(in)) {
+                    var s = wb.getSheet("Metrics");
+                    assertEquals(CellType.NUMERIC, s.getRow(1).getCell(0).getCellType(), "1/3 stays NUMERIC");
+                    assertEquals(CellType.NUMERIC, s.getRow(2).getCell(0).getCellType(), "0.1+0.2 stays NUMERIC");
+                    assertEquals(CellType.NUMERIC, s.getRow(3).getCell(0).getCellType(), "42.5 stays NUMERIC");
+                    assertEquals(CellType.NUMERIC, s.getRow(1).getCell(1).getCellType(), "0.1f stays NUMERIC");
+                    assertEquals(0.1d, s.getRow(1).getCell(1).getNumericCellValue(), "0.1f written as clean 0.1");
+                }
             } finally {
                 Files.deleteIfExists(output);
                 Files.deleteIfExists(tempDir);
