@@ -2,6 +2,7 @@ package local.excelmerge;
 
 import com.intellij.database.DatabaseDataKeys;
 import com.intellij.database.console.JdbcConsole;
+import com.intellij.database.console.JdbcConsoleProvider;
 import com.intellij.database.console.client.DatabaseSessionClientWithFile;
 import com.intellij.database.console.session.DatabaseSession;
 import com.intellij.database.console.session.DatabaseSessionManager;
@@ -9,7 +10,6 @@ import com.intellij.database.console.session.DatabaseSessionViewService;
 import com.intellij.database.console.session.SessionsUtil;
 import com.intellij.database.datagrid.ConsoleGridDataHookUp;
 import com.intellij.database.datagrid.DataGrid;
-import com.intellij.database.datagrid.DatabaseGridDataHookUp;
 import com.intellij.database.datagrid.GridColumn;
 import com.intellij.database.datagrid.GridRow;
 import com.intellij.database.datagrid.ModelIndex;
@@ -21,30 +21,36 @@ import com.intellij.database.remote.jdbc.LobInfo;
 import com.intellij.database.run.ReservedCellValue;
 import com.intellij.database.run.session.LogView;
 import com.intellij.database.run.ui.DataAccessType;
+import com.intellij.database.run.ui.grid.GridMainPanel;
 import com.intellij.execution.ui.RunnerLayoutUi;
 import com.intellij.openapi.fileEditor.FileEditorManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.ui.content.Content;
 
+import java.awt.Component;
+import java.awt.Container;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.text.Collator;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 final class ResultTabs {
     private static final DatabaseObjectFormatterConfig XLSX_FORMAT =
             new DatabaseObjectFormatterConfig(ObjectFormatterMode.DEFAULT);
-    private static final String TABLE_VIEW_GROUP_NAME = "表 / 视图";
     private static final ThreadLocal<Collator> NATURAL_COLLATOR = ThreadLocal.withInitial(() -> {
         Collator collator = Collator.getInstance(Locale.CHINA);
         collator.setStrength(Collator.SECONDARY);
@@ -78,27 +84,44 @@ final class ResultTabs {
 
     static List<Result> find(Project project, DataGrid focused) {
         Map<String, Result> results = new LinkedHashMap<>();
+        Set<JdbcConsole> visitedConsoles = Collections.newSetFromMap(new IdentityHashMap<>());
         for (JdbcConsole console : JdbcConsole.getActiveConsoles(project)) {
-            for (Content content : console.getContents()) {
-                addContent(content, console, results);
-            }
+            addConsole(console, visitedConsoles, results);
+        }
+        var editorManager = FileEditorManager.getInstance(project);
+        for (var openFile : editorManager.getOpenFiles()) {
+            addConsole(JdbcConsoleProvider.getValidConsole(project, openFile), visitedConsoles, results);
         }
         var views = DatabaseSessionViewService.getInstance();
         for (var session : DatabaseSessionManager.getSessions(project)) {
             for (DatabaseSessionClientWithFile client : session.getClientsWithFile()) {
+                if (client instanceof JdbcConsole console) {
+                    addConsole(console, visitedConsoles, results);
+                }
                 addView(views.getClientViewIfAny(client), client, results);
             }
             addView(views.getViewIfAny(session), null, results);
         }
-        for (var editor : FileEditorManager.getInstance(project).getAllEditors()) {
+        for (var editor : editorManager.getAllEditors()) {
             var grid = editor instanceof DataGridContainer container
                     ? container.getDataGrid() : editor.getUserData(DatabaseDataKeys.GRID_KEY);
-            addGrid(grid, editor.getName(), null, results);
+            var file = editor.getFile();
+            String title = file != null && !file.getName().isBlank() ? file.getName() : editor.getName();
+            addGrid(grid, title, null, results);
         }
         addGrid(focused, null, null, results);
         var sorted = new ArrayList<>(results.values());
         sorted.sort(Comparator.comparing(Result::scope, SCOPE_COMPARATOR));
         return List.copyOf(sorted);
+    }
+
+    private static void addConsole(JdbcConsole console, Set<JdbcConsole> visitedConsoles, Map<String, Result> results) {
+        if (console == null || !console.isValid() || !visitedConsoles.add(console)) {
+            return;
+        }
+        for (Content content : console.getContents()) {
+            addContent(content, console, results);
+        }
     }
 
     static int compareNatural(String left, String right) {
@@ -229,21 +252,68 @@ final class ResultTabs {
         return null;
     }
 
+    static DataGrid gridFromComponents(Component preferred, Component root) {
+        for (Component current = preferred; current != null; current = current.getParent()) {
+            DataGrid grid = directGrid(current);
+            if (grid != null) {
+                return grid;
+            }
+        }
+        if (root == null) {
+            return null;
+        }
+        var queue = new ArrayDeque<Component>();
+        queue.add(root);
+        while (!queue.isEmpty()) {
+            Component current = queue.poll();
+            DataGrid grid = directGrid(current);
+            if (grid != null) {
+                return grid;
+            }
+            if (current instanceof Container container) {
+                for (Component child : container.getComponents()) {
+                    if (child != null) {
+                        queue.add(child);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static DataGrid directGrid(Component component) {
+        if (component instanceof GridMainPanel panel) {
+            return panel.getGrid();
+        }
+        if (component instanceof DataGridContainer container) {
+            return container.getDataGrid();
+        }
+        return null;
+    }
+
     private static DataGrid gridFromContent(Content content) {
+        DataGrid fromComponents = gridFromComponents(content.getPreferredFocusableComponent(), content.getComponent());
+        if (fromComponents != null) {
+            return fromComponents;
+        }
+        DataGrid fromUserData = content.getUserData(DatabaseDataKeys.GRID_KEY);
+        if (fromUserData != null) {
+            return fromUserData;
+        }
         if (CONTENT_GRID_GETTER != null) {
             try {
                 if (CONTENT_GRID_GETTER.invoke(null, content) instanceof DataGrid grid) {
                     return grid;
                 }
             } catch (ReflectiveOperationException ignored) {
-                // Fall back to user data / container lookup below.
+                // Ignore reflective fallback failures on modular DataGrip builds.
             }
         }
-        DataGrid fromUserData = content.getUserData(DatabaseDataKeys.GRID_KEY);
-        if (fromUserData != null) {
-            return fromUserData;
-        }
-        return content.getComponent() instanceof DataGridContainer container ? container.getDataGrid() : null;
+        return null;
+    }
+
+    static boolean isConsoleHookup(Object hookup) {
+        return hookup instanceof ConsoleGridDataHookUp;
     }
 
     private static void addContent(Content content, DatabaseSessionClientWithFile client, Map<String, Result> results) {
@@ -253,9 +323,10 @@ final class ResultTabs {
     }
 
     private static void addGrid(DataGrid grid, String title, DatabaseSessionClientWithFile client, Map<String, Result> results) {
-        if (grid == null || Disposer.isDisposed(grid) || !(grid.getDataHookup() instanceof DatabaseGridDataHookUp hookup)) {
+        if (grid == null || Disposer.isDisposed(grid) || !isConsoleHookup(grid.getDataHookup())) {
             return;
         }
+        var hookup = (ConsoleGridDataHookUp) grid.getDataHookup();
         var session = hookup.getSession();
         var dbDataSource = hookup.getDataSource();
         var localSource = session != null ? session.getConnectionPoint().getDataSource() : null;
@@ -267,7 +338,6 @@ final class ResultTabs {
         if (results.containsKey(gridKey)) {
             return;
         }
-        boolean isConsole = hookup instanceof ConsoleGridDataHookUp;
         var databaseTable = hookup.getDatabaseTable();
         if (title == null || title.isBlank()) {
             title = grid.getDisplayName();
@@ -278,11 +348,10 @@ final class ResultTabs {
         if (title == null || title.isBlank()) {
             title = "查询结果";
         }
-        var sessionName = session != null ? Objects.requireNonNullElse(session.getTitle(), "查询会话") : "数据视图";
-        if (isConsole && client == null && session != null) {
-            var consoleHookup = (ConsoleGridDataHookUp) hookup;
+        var sessionName = session != null ? Objects.requireNonNullElse(session.getTitle(), "查询会话") : "查询会话";
+        if (client == null && session != null) {
             for (var candidate : session.getClientsWithFile()) {
-                if (candidate instanceof JdbcConsole console && consoleHookup.isChildOf(console)) {
+                if (candidate instanceof JdbcConsole console && hookup.isChildOf(console)) {
                     client = candidate;
                     break;
                 }
@@ -294,16 +363,9 @@ final class ResultTabs {
         String sourceName = localSource != null ? localSource.getName()
                 : (dbDataSource != null ? dbDataSource.getName() : sessionName);
 
-        String consoleId;
-        String consoleName;
-        if (!isConsole && client == null) {
-            consoleId = "tables:" + sourceId;
-            consoleName = TABLE_VIEW_GROUP_NAME;
-        } else {
-            var file = client == null ? null : client.getVirtualFile();
-            consoleId = file == null ? sessionKey : file.getUrl();
-            consoleName = file == null ? sessionName : SessionsUtil.getClientTitle(file);
-        }
+        var file = client == null ? null : client.getVirtualFile();
+        String consoleId = file == null ? sessionKey : file.getUrl();
+        String consoleName = file == null ? sessionName : SessionsUtil.getClientTitle(file);
         var scope = new Scope(sourceId, sourceName, consoleId, consoleName);
         results.put(gridKey, new Result(grid, scope, title));
     }
@@ -413,14 +475,8 @@ final class ResultTabs {
                 cells.add(values);
             }
             QueryRef queryRef = null;
-            if (includeQuery && grid.getDataHookup() instanceof DatabaseGridDataHookUp hookup) {
-                String fallback = null;
-                if (!(hookup instanceof ConsoleGridDataHookUp)) {
-                    var table = hookup.getDatabaseTable();
-                    String tableName = table != null && table.getName() != null ? table.getName() : title;
-                    fallback = "表 / 视图：" + tableName;
-                }
-                queryRef = new QueryRef(hookup.getQueryText(), hookup.getSubQueryIndex(), hookup.getSession(), fallback);
+            if (includeQuery && grid.getDataHookup() instanceof ConsoleGridDataHookUp hookup) {
+                queryRef = new QueryRef(hookup.getQueryText(), hookup.getSubQueryIndex(), hookup.getSession(), null);
             }
             return new Snapshot(sheetName, headers, cells, scope.displayLabel(), title, queryRef);
         }

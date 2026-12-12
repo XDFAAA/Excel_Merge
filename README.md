@@ -2,10 +2,10 @@
 
 # Excel Merge for DataGrip
 
-**一键将 DataGrip 中多个已打开的查询结果与表视图，合并导出为一份可直接交付的 `.xlsx` Excel 工作簿。**
+**一键将 DataGrip 中多个已打开的数据源对话或 SQL 脚本查询结果，合并导出为一份可直接交付的 `.xlsx` Excel 工作簿。**
 
 [![DataGrip](https://img.shields.io/badge/DataGrip-2026.1%2B%20(261.*%20~%20263.*%2B)-000000?logo=datagrip&logoColor=white)](#快速安装3-步上手)
-[![Release](https://img.shields.io/badge/version-1.4.0-3574F0)](https://github.com/XDFAAA/Excel_Merge/releases/latest)
+[![Release](https://img.shields.io/badge/version-1.4.1-3574F0)](https://github.com/XDFAAA/Excel_Merge/releases/latest)
 [![Download](https://img.shields.io/badge/Download-GitHub%20Releases-217346?logo=github&logoColor=white)](https://github.com/XDFAAA/Excel_Merge/releases/latest)
 
 [快速安装](#-快速安装3-步上手) · [效果预览](#-界面与导出效果) · [核心亮点](#-核心亮点) · [使用指南](#-使用指南) · [常见问题](#-常见问题) · [开发者指南](#-开发者指南)
@@ -20,7 +20,7 @@
 
 **Excel Merge for DataGrip** 帮你一步到位：
 
-- **一次合并多张表**：同时勾选不同数据源、不同 SQL 窗口以及表/视图的结果，一键生成单个多 Sheet 的 Excel 文件。
+- **一次合并多张结果表**：同时勾选不同数据源、不同已打开对话与 SQL 脚本的查询结果，一键生成单个多 Sheet 的 Excel 文件（自动过滤表/视图标签页，聚焦查询结果）。
 - **导出即可直接发给业务方**：自动冻结首行、开启筛选、配色表头与斑马纹、中英文列宽自适应，长数字/日期不乱码。
 - **自带可追溯的 `Query` 目录页**：在工作簿末尾自动生成目录，包含每张 Sheet 的直达超链接、来源库、行数以及精准对应的 SQL。
 - **只读当前数据，不偷偷重跑 SQL**：绝不会再次查询数据库；如果发现分页没加载完或有未提交修改，会主动提醒拦截。
@@ -61,7 +61,7 @@
 
 | 维度 | 特性说明 |
 | :--- | :--- |
-| **高效筛选与定位** | 左侧数据源与窗口支持自然排序（支持中文拼音与数字序号，如 `console_2` 排在 `console_10` 前；`表 / 视图` 置底）、顶部实时搜索（不丢勾选状态）、一键展开/折叠，以及自动高亮当前窗口与「仅当前对话」快捷筛选。 |
+| **高效筛选与定位** | 左侧按数据源展示所有已有查询结果的已打开对话与 SQL 脚本（自动过滤表/视图标签页），支持自然排序（中文拼音与数字序号，如 `console_2` 排在 `console_10` 前）、顶部实时搜索（不丢勾选状态）、一键展开/折叠，以及自动高亮当前窗口与「仅当前对话」快捷筛选。 |
 | **自由编排 Sheet** | 右侧表格支持关键字过滤、`Alt+Up / Alt+Down` 批量上下移、**鼠标直接拖拽排序**、`Space` 批量勾选；支持在「序号 `1, 2, 3`」与「查询结果名」两种命名方式间一键切换，改名时实时提示重名与非法字符清理。 |
 | **数据保真不踩坑** | • **原生日期/时间**（`>= 1900-01-01`）：写入 Excel 真日期格式，方便直接按年/月/日筛选与做数据透视表。<br>• **防长数字变形**：11～15 位整数自动禁止科学计数法；含 16 位以上长数字（如订单号、身份证号）时整列自动存为文本，防止精度丢失或 `VLOOKUP` 错配。<br>• **表头自动规范**：空白表头自动补名、重名表头自动编号，避免建透视表报错。 |
 | **SQL 精准溯源** | 工作簿末尾自动生成 `Query` 摘要页，包含**可点击跳转的 Sheet 超链接**、数据源/窗口名、结果名、数据行数与 SQL；同一窗口一次执行多条 SQL 时，能精准只提取当前结果对应的那一条语句。 |
@@ -154,6 +154,6 @@ Excel_Merge/
 ### 跨版本兼容设计
 
 - **`plugin.xml`**：仅声明 `since-build="261.24374.56"` 而不锁死 `until-build`，兼容 DataGrip 2026.1+ 后续小版本与大版本更新。
-- **`ResultTabs.gridFromContent`**：针对 DataGrip 2026.3 将 `ScriptingClientDataConsumer.getDataGrid(Content)` 迁移至 `com.intellij.database.grid.impl.ScriptingClientDataConsumerImpl` 的内部变更，采用运行时反射探测 + `GRID_KEY` 兜底，保证同一 JAR 包在 2026.1～2026.3+ 均可稳定运行。
+- **`ResultTabs.gridFromContent`**：针对 DataGrip 2026.3 将 `intellij.database.grid.impl` 设为内部模块（`visibility="internal"`）导致跨模块反射受限的变更，优先通过公开模块 `intellij.grid.impl` 中的 `GridMainPanel` / `DataGridContainer` 组件树直接提取 `DataGrid`，并保留 `GRID_KEY` 与旧版反射作为兜底，同时在 `addGrid` 中仅保留 `ConsoleGridDataHookUp`（过滤表/视图标签页），保证同一 JAR 包在 2026.1～2026.3+ 均可稳定识别所有已打开对话与脚本的查询结果。
 
 </details>

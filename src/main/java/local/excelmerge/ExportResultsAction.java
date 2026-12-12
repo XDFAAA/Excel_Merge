@@ -59,7 +59,7 @@ public final class ExportResultsAction extends DumbAwareAction {
         ResultTabs.Scope activeScope = focused == null ? ResultTabs.scopeForConsole(JdbcConsole.findConsole(event)) : null;
         var results = ResultTabs.find(project, focused);
         if (results.isEmpty()) {
-            Messages.showInfoMessage(project, "当前项目没有已打开的查询结果或表视图。请先在 DataGrip 执行查询或打开表。", "导出查询结果");
+            Messages.showInfoMessage(project, "当前项目没有已打开的查询结果。请先在 DataGrip 的数据源对话或 SQL 脚本中执行查询。", "导出查询结果");
             return;
         }
 

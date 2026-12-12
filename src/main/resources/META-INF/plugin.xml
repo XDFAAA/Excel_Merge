@@ -1,13 +1,13 @@
 <idea-plugin>
     <id>io.github.xdfaaa.excelmerge</id>
     <name>Excel Merge</name>
-    <version>1.4.0</version>
+    <version>1.4.1</version>
     <vendor url="https://github.com/XDFAAA/Excel_Merge">XDFAAA</vendor>
     <description><![CDATA[
-        <p>Export multiple open DataGrip query results and table/view tabs into a single, ready-to-share <code>.xlsx</code> Excel workbook with one click.</p>
+        <p>Export multiple open DataGrip query results into a single, ready-to-share <code>.xlsx</code> Excel workbook with one click.</p>
         <h3>Key Features</h3>
         <ul>
-            <li><b>Multi-tab Merge:</b> Select query results and table views across multiple data sources and consoles into one multi-sheet workbook.</li>
+            <li><b>Multi-tab Merge:</b> Select query results across multiple open data sources, consoles, and SQL scripts into one multi-sheet workbook (table/view tabs are excluded automatically).</li>
             <li><b>Ready-to-Deliver Formatting:</b> Frozen header row, AutoFilter, clean header styling, zebra striping, and auto-adjusted column widths for both English and CJK text.</li>
             <li><b>Analysis-Grade Data Fidelity:</b> Native Excel dates (&gt;= 1900-01-01) for pivot grouping, scientific-notation protection for 11–15 digit integers, text preservation for 16+ digit IDs/numbers, and automatic header deduplication.</li>
             <li><b>Traceable Query Summary Sheet:</b> Automatically appends a <code>Query</code> sheet with clickable hyperlinks to each sheet, source metadata, row counts, and exact per-statement SQL extracted via PSI.</li>
@@ -16,6 +16,11 @@
         <p><b>Entry Points:</b> <i>Tools &rarr; 导出查询结果到 Excel</i>, query result toolbar button, or result grid context menu.</p>
     ]]></description>
     <change-notes><![CDATA[
+        <h3>1.4.1</h3>
+        <ul>
+            <li>Fixed DataGrip 2026.3+ multi-console/script result discovery by extracting <code>DataGrid</code> from public <code>GridMainPanel</code>/<code>DataGridContainer</code> component trees instead of relying on internal module reflection.</li>
+            <li>Excluded table and view editor tabs so the left tree and export list focus strictly on open data source consoles and SQL script query results.</li>
+        </ul>
         <h3>1.4.0</h3>
         <ul>
             <li>Prepared official JetBrains Marketplace metadata (plugin ID, vendor, description, and plugin icon).</li>
@@ -31,7 +36,7 @@
     </extensions>
     <actions>
         <action id="ExcelMerge.ExportResults" class="local.excelmerge.ExportResultsAction"
-                text="导出查询结果到 Excel" description="选择已打开的查询结果或表视图并保存为一个工作簿"
+                text="导出查询结果到 Excel" description="选择已打开的对话或脚本查询结果并保存为一个工作簿"
                 icon="AllIcons.ToolbarDecorator.Export">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
             <add-to-group group-id="Console.TableResult.Group.Common.Last" anchor="last"/>

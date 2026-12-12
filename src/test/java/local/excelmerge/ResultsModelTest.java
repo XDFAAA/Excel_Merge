@@ -1,5 +1,11 @@
 package local.excelmerge;
 
+import com.intellij.database.datagrid.DataGrid;
+import com.intellij.database.editor.DataGridContainer;
+
+import javax.swing.JLabel;
+import javax.swing.JPanel;
+import java.lang.reflect.Proxy;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.NoSuchFileException;
@@ -185,6 +191,44 @@ final class ResultsModelTest {
             assertEquals("查询结果_20261210_113000.xlsx",
                     ExportDialog.suggestFileName(Set.of(scopeA, scopeB), "20261210_113000"),
                     "multiple scopes fall back to default prefix");
+        });
+
+        test("ResultTabs.gridFromComponents locates wrapped DataGrid from preferred child or root container", () -> {
+            DataGrid stubGrid = (DataGrid) Proxy.newProxyInstance(
+                    DataGrid.class.getClassLoader(),
+                    new Class<?>[]{DataGrid.class},
+                    (proxy, method, args) -> null);
+
+            final class GridContainerPanel extends JPanel implements DataGridContainer {
+                @Override
+                public DataGrid getDataGrid() {
+                    return stubGrid;
+                }
+            }
+
+            var outer = new JPanel();
+            var inner = new JPanel();
+            var gridPanel = new GridContainerPanel();
+            var focusChild = new JLabel("cell");
+            gridPanel.add(focusChild);
+            inner.add(gridPanel);
+            outer.add(inner);
+
+            assertEquals(stubGrid, ResultTabs.gridFromComponents(focusChild, null),
+                    "finds grid by walking up from preferred focusable component");
+            assertEquals(stubGrid, ResultTabs.gridFromComponents(null, outer),
+                    "finds grid by traversing wrapped content component hierarchy");
+
+            var logPanel = new JPanel();
+            var logText = new JLabel("output");
+            logPanel.add(logText);
+            assertEquals(null, ResultTabs.gridFromComponents(logText, logPanel),
+                    "returns null for non-grid content tabs such as Output logs");
+        });
+
+        test("ResultTabs.isConsoleHookup excludes null and non-console table/view hookups", () -> {
+            assertFalse(ResultTabs.isConsoleHookup(null), "null hookup excluded");
+            assertFalse(ResultTabs.isConsoleHookup("table-hookup"), "non-console hookup excluded");
         });
     }
 }
