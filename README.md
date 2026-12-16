@@ -5,7 +5,7 @@
 **一键将 DataGrip 中多个已打开的数据源对话或 SQL 脚本查询结果，合并导出为一份可直接交付的 `.xlsx` Excel 工作簿。**
 
 [![DataGrip](https://img.shields.io/badge/DataGrip-2026.1%2B%20(261.*%20~%20263.*%2B)-000000?logo=datagrip&logoColor=white)](#快速安装3-步上手)
-[![Release](https://img.shields.io/badge/version-1.4.2-3574F0)](https://github.com/XDFAAA/Excel_Merge/releases/latest)
+[![Release](https://img.shields.io/badge/version-1.4.3-3574F0)](https://github.com/XDFAAA/Excel_Merge/releases/latest)
 [![Download](https://img.shields.io/badge/Download-GitHub%20Releases-217346?logo=github&logoColor=white)](https://github.com/XDFAAA/Excel_Merge/releases/latest)
 
 [快速安装](#-快速安装3-步上手) · [效果预览](#-界面与导出效果) · [核心亮点](#-核心亮点) · [使用指南](#-使用指南) · [常见问题](#-常见问题) · [开发者指南](#-开发者指南)
