@@ -21,6 +21,7 @@ import com.intellij.database.run.ReservedCellValue;
 import com.intellij.database.run.session.LogView;
 import com.intellij.database.run.ui.DataAccessType;
 import com.intellij.database.run.ui.grid.GridMainPanel;
+import com.intellij.database.settings.DataGridSettings;
 import com.intellij.execution.ui.RunnerLayoutUi;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.fileEditor.FileEditorManager;
@@ -38,6 +39,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -526,7 +528,8 @@ final class ResultTabs {
 
         private record SnapshotPlan(List<ModelIndex<GridColumn>> columns, List<ModelIndex<GridRow>> rows,
                                     List<GridColumn> descriptors, List<String> headers,
-                                    int initialModelRowCount, ObjectFormatter formatter, QueryRef queryRef) {}
+                                    int initialModelRowCount, ObjectFormatter formatter,
+                                    ZoneId temporalZone, QueryRef queryRef) {}
 
         Snapshot snapshotChunked(String sheetName, boolean includeQuery, int expectedRows,
                                  Consumer<Runnable> edtRunner, Runnable checkCanceled) {
@@ -562,7 +565,7 @@ final class ResultTabs {
                         queryRef = new QueryRef(hookup.getQueryText(), hookup.getSubQueryIndex(), hookup.getSession(), null);
                     }
                     planRef.set(new SnapshotPlan(columns, rows, descriptors, headers,
-                            model.getRowCount(), grid.getObjectFormatter(), queryRef));
+                            model.getRowCount(), grid.getObjectFormatter(), effectiveZone(grid), queryRef));
                 } catch (RuntimeException exception) {
                     failure.set(exception);
                 }
@@ -593,7 +596,7 @@ final class ResultTabs {
                             for (int column = 0; column < colCount; column++) {
                                 try {
                                     values[column] = cellValue(model.getValueAt(row, plan.columns().get(column)),
-                                            plan.descriptors().get(column), plan.formatter());
+                                            plan.descriptors().get(column), plan.formatter(), plan.temporalZone());
                                 } catch (IllegalArgumentException exception) {
                                     throw new IllegalArgumentException(
                                             sheetName + " · 第 " + (r + 1) + " 行 · " + plan.headers().get(column)
@@ -614,8 +617,14 @@ final class ResultTabs {
         }
     }
 
+    static ZoneId effectiveZone(DataGrid grid) {
+        DataGridSettings settings = grid == null ? null : grid.getUserData(DatabaseDataKeys.DATA_GRID_SETTINGS_KEY);
+        ZoneId configured = settings == null ? null : settings.getEffectiveZoneId();
+        return configured != null ? configured : ZoneOffset.UTC;
+    }
+
     static Object normalizeTemporal(Object value) {
-        return normalizeTemporal(value, ZoneId.systemDefault());
+        return normalizeTemporal(value, ZoneOffset.UTC);
     }
 
     static Object normalizeTemporal(Object value, ZoneId zone) {
@@ -623,7 +632,7 @@ final class ResultTabs {
             return new WorkbookWriter.ExcelDate(date);
         }
         if (value instanceof java.sql.Date sqlDate) {
-            LocalDate date = sqlDate.toLocalDate();
+            LocalDate date = Instant.ofEpochMilli(sqlDate.getTime()).atZone(zone).toLocalDate();
             if (!date.isBefore(WorkbookWriter.MIN_EXCEL_DATE)) {
                 return new WorkbookWriter.ExcelDate(date);
             }
@@ -633,7 +642,10 @@ final class ResultTabs {
             return toExcelDateTime(dateTime);
         }
         if (value instanceof java.sql.Timestamp timestamp) {
-            return toExcelDateTime(timestamp.toLocalDateTime());
+            return toExcelDateTime(LocalDateTime.ofInstant(timestamp.toInstant(), zone));
+        }
+        if (value instanceof java.util.Date utilDate && !(value instanceof java.sql.Time)) {
+            return toExcelDateTime(LocalDateTime.ofInstant(Instant.ofEpochMilli(utilDate.getTime()), zone));
         }
         if (value instanceof OffsetDateTime offsetDateTime) {
             return toExcelDateTime(offsetDateTime.atZoneSameInstant(zone).toLocalDateTime());
@@ -683,6 +695,10 @@ final class ResultTabs {
     }
 
     static Object cellValue(Object value, GridColumn column, ObjectFormatter formatter) {
+        return cellValue(value, column, formatter, ZoneOffset.UTC);
+    }
+
+    static Object cellValue(Object value, GridColumn column, ObjectFormatter formatter, ZoneId zone) {
         if (value == null || value == ReservedCellValue.UNSET || value == ReservedCellValue.NULL) {
             return null;
         }
@@ -722,7 +738,9 @@ final class ResultTabs {
             }
             return formatter.objectToString(value, column, XLSX_FORMAT);
         }
-        Object temporal = normalizeTemporal(value);
+        Object temporal = value instanceof java.sql.Date
+                ? normalizeTemporal(value, ZoneOffset.UTC)
+                : normalizeTemporal(value, zone);
         if (temporal != null) {
             return temporal;
         }

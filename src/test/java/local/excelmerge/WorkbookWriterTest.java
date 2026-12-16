@@ -1,7 +1,10 @@
 package local.excelmerge;
 
+import com.intellij.database.DatabaseDataKeys;
+import com.intellij.database.datagrid.DataGrid;
 import com.intellij.database.extractors.ObjectFormatter;
 import com.intellij.database.run.ReservedCellValue;
+import com.intellij.database.settings.DataGridSettings;
 import org.apache.poi.ss.usermodel.CellType;
 import org.apache.poi.ss.usermodel.DateUtil;
 import org.apache.poi.ss.usermodel.FillPatternType;
@@ -14,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Blob;
 import java.sql.Date;
+import java.sql.Time;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -293,6 +297,105 @@ final class WorkbookWriterTest {
                 Files.deleteIfExists(output);
                 Files.deleteIfExists(tempDir);
             }
+        });
+
+        test("ResultTabs preserves DataGrip UTC timestamps without system timezone +8h shift", () -> {
+            ObjectFormatter stubFormatter = (ObjectFormatter) Proxy.newProxyInstance(
+                    ObjectFormatter.class.getClassLoader(),
+                    new Class<?>[]{ObjectFormatter.class},
+                    (proxy, method, args) -> args != null && args.length > 0 ? String.valueOf(args[0]) : "");
+
+            // DataGrip reads 2026-12-14 18:31:38.000 via UTC Calendar -> Timestamp instant 2026-12-14T18:31:38Z
+            Timestamp utcTimestamp = Timestamp.from(Instant.parse("2026-12-14T18:31:38Z"));
+            Object normalized = ResultTabs.cellValue(utcTimestamp, null, stubFormatter);
+            assertTrue(normalized instanceof WorkbookWriter.ExcelDateTime dt
+                    && dt.value().equals(LocalDateTime.of(2026, 12, 14, 18, 31, 38))
+                    && !dt.hasMillis(),
+                    "UTC-encoded Timestamp must stay 2026-12-14 18:31:38, got: " + normalized);
+
+            Timestamp utcTimestampMillis = Timestamp.from(Instant.parse("2026-12-14T18:31:38.456Z"));
+            Object normalizedMillis = ResultTabs.cellValue(utcTimestampMillis, null, stubFormatter);
+            assertTrue(normalizedMillis instanceof WorkbookWriter.ExcelDateTime dt
+                    && dt.value().equals(LocalDateTime.of(2026, 12, 14, 18, 31, 38, 456_000_000))
+                    && dt.hasMillis(),
+                    "UTC-encoded Timestamp with millis must preserve .456 without zone shift");
+
+            Instant utcInstant = Instant.parse("2026-12-14T18:31:38Z");
+            Object normalizedInstant = ResultTabs.cellValue(utcInstant, null, stubFormatter);
+            assertTrue(normalizedInstant instanceof WorkbookWriter.ExcelDateTime dt
+                    && dt.value().equals(LocalDateTime.of(2026, 12, 14, 18, 31, 38)),
+                    "Instant without custom zone must export in UTC, got: " + normalizedInstant);
+
+            java.util.Date utilDate = new java.util.Date(Instant.parse("2026-12-14T18:31:38Z").toEpochMilli());
+            Object normalizedUtilDate = ResultTabs.cellValue(utilDate, null, stubFormatter);
+            assertTrue(normalizedUtilDate instanceof WorkbookWriter.ExcelDateTime dt
+                    && dt.value().equals(LocalDateTime.of(2026, 12, 14, 18, 31, 38)),
+                    "java.util.Date must export as ExcelDateTime in UTC, got: " + normalizedUtilDate);
+
+            Time sqlTime = Time.valueOf("18:31:38");
+            assertTrue(ResultTabs.cellValue(sqlTime, null, stubFormatter) instanceof String,
+                    "java.sql.Time must stay formatted text rather than 1970-01-01 ExcelDateTime");
+
+            Date utcSqlDate = new Date(Instant.parse("2026-12-14T00:00:00Z").toEpochMilli());
+            Object normalizedDate = ResultTabs.normalizeTemporal(utcSqlDate, ZoneOffset.UTC);
+            assertTrue(normalizedDate instanceof WorkbookWriter.ExcelDate ed
+                    && ed.value().equals(LocalDate.of(2026, 12, 14)),
+                    "UTC-encoded sql.Date stays 2026-12-14");
+            Object dateWithNegativeGridZone = ResultTabs.cellValue(utcSqlDate, null, stubFormatter, ZoneId.of("America/New_York"));
+            assertTrue(dateWithNegativeGridZone instanceof WorkbookWriter.ExcelDate ed
+                    && ed.value().equals(LocalDate.of(2026, 12, 14)),
+                    "sql.Date keeps UTC calendar date even when DataGrid formatting zone is negative offset");
+
+            Object tsWithConfiguredZone = ResultTabs.cellValue(utcTimestamp, null, stubFormatter, ZoneId.of("Asia/Shanghai"));
+            assertTrue(tsWithConfiguredZone instanceof WorkbookWriter.ExcelDateTime dt
+                    && dt.value().equals(LocalDateTime.of(2026, 12, 15, 2, 31, 38)),
+                    "explicit DataGrid formatting zone shifts Timestamp consistently with DataGrid display");
+
+            Timestamp preEpochMillis = Timestamp.from(Instant.parse("1960-05-01T12:34:56.789Z"));
+            Object normalizedPreEpoch = ResultTabs.cellValue(preEpochMillis, null, stubFormatter);
+            assertTrue(normalizedPreEpoch instanceof WorkbookWriter.ExcelDateTime dt
+                    && dt.value().equals(LocalDateTime.of(1960, 5, 1, 12, 34, 56, 789_000_000))
+                    && dt.hasMillis(),
+                    "pre-1970 Timestamp preserves exact UTC time and millis");
+
+            // End-to-end write & read back from .xlsx
+            Path tempDir = Files.createTempDirectory("excel-merge-tz-test-");
+            Path output = tempDir.resolve("tz.xlsx");
+            try {
+                var sheet = new WorkbookWriter.Sheet("Events", List.of("created_at"),
+                        List.<Object[]>of(new Object[]{normalized}), null);
+                WorkbookWriter.write(output, List.of(sheet), false, true, () -> {});
+                try (var in = Files.newInputStream(output); var wb = new XSSFWorkbook(in)) {
+                    var cell = wb.getSheet("Events").getRow(1).getCell(0);
+                    assertEquals(LocalDateTime.of(2026, 12, 14, 18, 31, 38), cell.getLocalDateTimeCellValue(),
+                            "exported xlsx cell value matches 2026-12-14 18:31:38");
+                }
+            } finally {
+                Files.deleteIfExists(output);
+                Files.deleteIfExists(tempDir);
+            }
+        });
+
+        test("ResultTabs.effectiveZone defaults to UTC and honors DataGridSettings effectiveZoneId", () -> {
+            DataGrid defaultGrid = (DataGrid) Proxy.newProxyInstance(
+                    DataGrid.class.getClassLoader(),
+                    new Class<?>[]{DataGrid.class},
+                    (proxy, method, args) -> null);
+            assertEquals(ZoneOffset.UTC, ResultTabs.effectiveZone(null), "null grid defaults to UTC");
+            assertEquals(ZoneOffset.UTC, ResultTabs.effectiveZone(defaultGrid), "grid without settings defaults to UTC");
+
+            ZoneId tokyo = ZoneId.of("Asia/Tokyo");
+            DataGridSettings customSettings = (DataGridSettings) Proxy.newProxyInstance(
+                    DataGridSettings.class.getClassLoader(),
+                    new Class<?>[]{DataGridSettings.class},
+                    (proxy, method, args) -> "getEffectiveZoneId".equals(method.getName()) ? tokyo : null);
+            DataGrid configuredGrid = (DataGrid) Proxy.newProxyInstance(
+                    DataGrid.class.getClassLoader(),
+                    new Class<?>[]{DataGrid.class},
+                    (proxy, method, args) -> "getUserData".equals(method.getName())
+                            && args != null && args.length == 1
+                            && args[0] == DatabaseDataKeys.DATA_GRID_SETTINGS_KEY ? customSettings : null);
+            assertEquals(tokyo, ResultTabs.effectiveZone(configuredGrid), "honors configured DataGridSettings zone");
         });
     }
 }
